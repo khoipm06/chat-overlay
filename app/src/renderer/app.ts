@@ -14,6 +14,8 @@ import type {
   SpeechStatus,
   StoredTurn,
   StreamEvent,
+  ThreadRecord,
+  ThreadStateSnapshot,
   TurnMetrics,
   VerboseOutputMode,
 } from '../shared/types';
@@ -31,6 +33,8 @@ import { hydrateRenderedMarkdown, markdownToSpokenText, renderMarkdownHtml } fro
 import { PopoverController, type PopoverEntry } from './popovers';
 import { renderTabbedSettingsDrawer } from './settings-drawer';
 import { playAttentionChime, playDoneChime } from './sound';
+import { createTerminalDrawer, type TerminalDrawerHandle } from './terminal-drawer';
+import { createThreadsSidebar, type ThreadsSidebarHandle } from './threads-sidebar';
 import { escapeHtmlText, presentToolCall, renderToolDetailHtml } from './tool-presenter';
 
 // DOM refs
@@ -92,6 +96,14 @@ const composerInput = document.getElementById('composer-input') as HTMLTextAreaE
 const composerCard = document.getElementById('composer-card')!;
 
 const btnAddContext = document.getElementById('btn-add-context')!;
+const btnThreadsToggle = document.getElementById('btn-threads-toggle')!;
+const threadsBadgeDot = document.getElementById('threads-badge-dot')!;
+const sidebarBackdrop = document.getElementById('sidebar-backdrop')!;
+const threadsSidebarEl = document.getElementById('threads-sidebar')!;
+const btnTerminal = document.getElementById('btn-terminal')!;
+const terminalDrawerEl = document.getElementById('terminal-drawer')!;
+const btnWorktreeToggle = document.getElementById('btn-worktree-toggle') as HTMLButtonElement;
+const worktreeToggleLabel = document.getElementById('worktree-toggle-label')!;
 const btnModePicker = document.getElementById('btn-mode-picker')!;
 const modeLabel = document.getElementById('mode-label')!;
 const btnModelPicker = document.getElementById('btn-model-picker')!;
@@ -367,6 +379,8 @@ function formatTurnMetrics(m: TurnMetrics): { text: string; tooltip: string } {
 function updateUndoRedoButtons(): void {
   btnUndoChat.disabled = isStreaming || undoStack.length === 0;
   btnRedoChat.disabled = isStreaming || redoStack.length === 0;
+  btnUndoChat.classList.toggle('hidden', undoStack.length === 0);
+  btnRedoChat.classList.toggle('hidden', redoStack.length === 0);
   btnUndoChat.title =
     undoStack.length > 0
       ? `Local Undo Revert (${undoStack.length} saved · Git checkpoint)`
@@ -375,6 +389,145 @@ function updateUndoRedoButtons(): void {
     redoStack.length > 0
       ? `Local Redo Revert (${redoStack.length} saved)`
       : 'Nothing to redo';
+}
+
+let threadState: ThreadStateSnapshot = {
+  projects: [],
+  threads: [],
+  activeProjectId: null,
+  activeThreadId: null,
+};
+let draftUseWorktree = false;
+let terminalOpen = false;
+let sidebarOpen = false;
+let threadsSidebarHandle: ThreadsSidebarHandle | null = null;
+let terminalDrawerHandle: TerminalDrawerHandle | null = null;
+
+function getActiveThreadRecord(): ThreadRecord | null {
+  const tid = currentSessionId || threadState.activeThreadId;
+  if (!tid) return null;
+  return threadState.threads.find((t) => t.id === tid) || null;
+}
+
+function renderWorktreeToggle(): void {
+  const active = getActiveThreadRecord();
+  if (active?.worktree?.enabled) {
+    btnWorktreeToggle.classList.remove('hidden');
+    btnWorktreeToggle.classList.add('active');
+    btnWorktreeToggle.disabled = true;
+    worktreeToggleLabel.textContent = active.worktree.branch.replace(/^chat\//, '');
+    btnWorktreeToggle.title = `Isolated worktree branch: ${active.worktree.branch}`;
+    return;
+  }
+  if (turns.length > 0 || !gitGlance.isRepo) {
+    btnWorktreeToggle.classList.add('hidden');
+    return;
+  }
+  btnWorktreeToggle.classList.remove('hidden');
+  btnWorktreeToggle.disabled = false;
+  btnWorktreeToggle.classList.toggle('active', draftUseWorktree);
+  worktreeToggleLabel.textContent = draftUseWorktree ? 'Worktree' : 'Local';
+  btnWorktreeToggle.title = draftUseWorktree
+    ? 'New prompt will run in an isolated Git worktree branch'
+    : 'Run in active folder (click to switch to isolated Git worktree)';
+}
+
+function setSidebarOpen(open: boolean, persist = true): void {
+  sidebarOpen = open;
+  document.body.classList.toggle('sidebar-open', open);
+  btnThreadsToggle.setAttribute('aria-expanded', String(open));
+  btnThreadsToggle.classList.toggle('active', open);
+  threadsSidebarHandle?.setVisibilityState(overlayVisible, open);
+  if (persist && settings && settings.sidebarOpen !== open) {
+    void window.agentOverlay.updateSettings({ sidebarOpen: open }).then((updated) => {
+      settings = updated;
+    });
+  }
+}
+
+function toggleTerminalDrawer(force?: boolean): void {
+  terminalOpen = force !== undefined ? force : !terminalOpen;
+  terminalDrawerEl.classList.toggle('hidden', !terminalOpen);
+  btnTerminal.classList.toggle('active', terminalOpen);
+  if (terminalOpen) {
+    const active = getActiveThreadRecord();
+    void terminalDrawerHandle?.bindThread(
+      currentSessionId || 'draft',
+      currentSessionWorkspaceDir || settings?.workspaceDir || '',
+      active?.worktree?.branch || null,
+    );
+    terminalDrawerHandle?.focusInput();
+  }
+}
+
+function syncThreadsUiFromSnapshot(snap: ThreadStateSnapshot): void {
+  threadState = snap;
+  threadsSidebarHandle?.update(snap);
+  const bgApproval = snap.threads.some(
+    (t) => t.id !== snap.activeThreadId && t.status === 'waiting_approval',
+  );
+  const bgActivity = snap.threads.some(
+    (t) =>
+      t.id !== snap.activeThreadId &&
+      (t.status === 'working' || t.status === 'waiting_approval' || t.unread),
+  );
+  threadsBadgeDot.classList.toggle('hidden', !bgActivity);
+  threadsBadgeDot.classList.toggle('approval', bgApproval);
+
+  const activeProj = snap.projects.find((p) => p.id === snap.activeProjectId);
+  if (activeProj) {
+    workspaceNameEl.textContent = activeProj.name;
+  }
+  const activeThr = snap.threads.find((t) => t.id === snap.activeThreadId);
+  if (activeThr) {
+    currentSessionTitle = activeThr.title;
+    sessionTitleChip.textContent = activeThr.title;
+  } else if (!currentSessionId) {
+    currentSessionTitle = 'New thread';
+    sessionTitleChip.textContent = 'New thread';
+  }
+  renderWorktreeToggle();
+}
+
+async function switchToThread(threadId: string): Promise<void> {
+  const res = await window.agentOverlay.selectThread(threadId);
+  if (!res) return;
+  turns = structuredClone(res.turns || []);
+  currentSessionId = res.thread.id;
+  currentSessionIsRemote = Boolean(res.thread.isRemote);
+  currentSessionUpdatedAt = res.thread.updatedAt;
+  currentSessionTitle = res.thread.title;
+  currentSessionWorkspaceDir = res.thread.workingDir || res.thread.projectPath;
+  if (settings) settings.workspaceDir = res.thread.projectPath;
+  catalog = res.catalog;
+  undoStack = [];
+  redoStack = [];
+  pendingAttachments = [];
+  draftUseWorktree = Boolean(res.thread.worktree?.enabled);
+  needsContextReplay = !res.thread.isRemote && turns.length > 0 && !res.catalog.sessionId;
+  isStreaming = res.thread.status === 'working';
+  isCancelling = false;
+  renderAttachments();
+  rebuildMessagesList(isStreaming);
+  updateUndoRedoButtons();
+  updateSendButton();
+  setLiveStatus(
+    isStreaming,
+    isStreaming ? 'thinking' : 'idle',
+    res.thread.statusLabel || (isStreaming ? 'Working...' : 'Ready'),
+  );
+  renderHeaderAndPickers();
+  void refreshGitGlance();
+  if (terminalOpen) {
+    void terminalDrawerHandle?.bindThread(
+      res.thread.id,
+      currentSessionWorkspaceDir,
+      res.thread.worktree?.branch || null,
+    );
+  }
+  if (appShell.clientWidth < 640 && sidebarOpen) {
+    setSidebarOpen(false, false);
+  }
 }
 
 function showNotice(message: string, warn = false): void {
@@ -1027,7 +1180,8 @@ async function redoChatRevert(): Promise<void> {
   await applySnapshotRestore(snap, undoStack);
 }
 
-function rebuildMessagesList(): void {
+function rebuildMessagesList(keepLastStreaming = false): void {
+  activeTurn = null;
   messagesView.innerHTML = '';
   if (turns.length === 0) {
     messagesView.classList.add('hidden');
@@ -1035,14 +1189,23 @@ function rebuildMessagesList(): void {
   } else {
     welcomeView.classList.add('hidden');
     messagesView.classList.remove('hidden');
-    for (const t of turns) buildTurnDom(t, false);
+    for (let i = 0; i < turns.length; i++) {
+      const streamThis = keepLastStreaming && i === turns.length - 1;
+      const refs = buildTurnDom(turns[i], streamThis);
+      if (streamThis) activeTurn = refs;
+    }
   }
+  renderWorktreeToggle();
 }
 
 async function persistCurrentSession(): Promise<void> {
   if (!currentSessionId || turns.length === 0) return;
   const now = Date.now();
   currentSessionUpdatedAt = now;
+  if (threadState.threads.some((t) => t.id === currentSessionId)) {
+    await window.agentOverlay.saveThreadTurns(currentSessionId, turns, currentSessionTitle);
+    return;
+  }
   await window.agentOverlay.saveSession({
     id: currentSessionId,
     title: currentSessionTitle,
@@ -1546,15 +1709,19 @@ async function requestStopGeneration(): Promise<void> {
       showNotice('Stopped response wait.');
     }
   }, 2600);
-  await window.agentOverlay.cancelTurn();
+  await window.agentOverlay.cancelTurn(currentSessionId || undefined);
 }
 
-async function submitPrompt(overridePrompt?: QueuedPrompt): Promise<void> {
+async function submitPrompt(
+  overridePrompt?: QueuedPrompt,
+  submitOpts?: { backgroundNewThread?: boolean },
+): Promise<void> {
   clipboardActionsBar.classList.add('hidden');
   const raw = overridePrompt ? overridePrompt.text.trim() : composerInput.value.trim();
   const hasDraft = Boolean(raw || (overridePrompt?.attachments.length ?? pendingAttachments.length) > 0);
+  const runInBackgroundThread = Boolean(submitOpts?.backgroundNewThread);
 
-  if (isStreaming && !overridePrompt) {
+  if (isStreaming && !overridePrompt && !runInBackgroundThread) {
     if (!hasDraft) {
       await requestStopGeneration();
       return;
@@ -1600,6 +1767,45 @@ async function submitPrompt(overridePrompt?: QueuedPrompt): Promise<void> {
     }
   }
 
+  const expanded = overridePrompt ? raw : expandSlashTemplate(raw);
+  if (!overridePrompt) {
+    composerInput.value = '';
+    autoResizeComposer();
+  }
+  popovers.close();
+
+  if (runInBackgroundThread) {
+    if (!overridePrompt) {
+      await resolveInlineMentionsToAttachments(expanded);
+    }
+    const bgAtts = overridePrompt ? [...overridePrompt.attachments] : [...pendingAttachments];
+    pendingAttachments = [];
+    renderAttachments();
+    updateSendButton();
+
+    const targetDir = currentSessionWorkspaceDir || settings.workspaceDir;
+    let bgCheckpoint: string | null = null;
+    if (settings.revertMode === 'workspace_and_chat' && gitGlance.isRepo) {
+      const ckpt = await window.agentOverlay.captureCheckpoint(targetDir);
+      bgCheckpoint = ckpt.treeSha;
+    }
+
+    const bgThread = await window.agentOverlay.sendThreadPrompt({
+      threadId: null,
+      projectId: threadState.activeProjectId,
+      prompt: expanded,
+      displayPrompt: expanded,
+      attachments: bgAtts,
+      useWorktree: draftUseWorktree,
+      harness: catalog.harness,
+      model: catalog.currentModel || undefined,
+      checkpointBefore: bgCheckpoint,
+      background: true,
+    });
+    showNotice(`Running "${bgThread.title}" in background${bgThread.worktree?.enabled ? ' (worktree)' : ''}`);
+    return;
+  }
+
   isStreaming = true;
   isCancelling = false;
   followBottom = true;
@@ -1609,13 +1815,6 @@ async function submitPrompt(overridePrompt?: QueuedPrompt): Promise<void> {
   updateUndoRedoButtons();
   lastPromptUsedVoice = usedVoiceForDraft;
   usedVoiceForDraft = false;
-
-  const expanded = overridePrompt ? raw : expandSlashTemplate(raw);
-  if (!overridePrompt) {
-    composerInput.value = '';
-    autoResizeComposer();
-  }
-  popovers.close();
 
   try {
     setLiveStatus(true, 'warming', 'Preparing context...');
@@ -1670,7 +1869,33 @@ async function submitPrompt(overridePrompt?: QueuedPrompt): Promise<void> {
     activeTurn = buildTurnDom(turn, true);
     scrollToBottomIfPinned();
 
-    await window.agentOverlay.sendPrompt(promptForAgent, atts);
+    const sentThread = await window.agentOverlay.sendThreadPrompt({
+      threadId: currentSessionId,
+      projectId: threadState.activeProjectId,
+      prompt: promptForAgent,
+      displayPrompt: expanded,
+      attachments: atts,
+      useWorktree: draftUseWorktree,
+      harness: catalog.harness,
+      model: catalog.currentModel || undefined,
+      checkpointBefore,
+      background: false,
+    });
+    currentSessionId = sentThread.id;
+    currentSessionTitle = sentThread.title;
+    sessionTitleChip.textContent = sentThread.title;
+    if (sentThread.workingDir !== currentSessionWorkspaceDir) {
+      currentSessionWorkspaceDir = sentThread.workingDir;
+      void refreshGitGlance();
+      if (terminalOpen) {
+        void terminalDrawerHandle?.bindThread(
+          sentThread.id,
+          sentThread.workingDir,
+          sentThread.worktree?.branch || null,
+        );
+      }
+    }
+    renderWorktreeToggle();
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     if (cancelFailsafeTimer !== null) {
@@ -1715,19 +1940,29 @@ async function startNewConversation(): Promise<void> {
   undoStack = [];
   redoStack = [];
   pendingAttachments = [];
+  draftUseWorktree = false;
   currentSessionId = null;
   currentSessionIsRemote = false;
   currentSessionUpdatedAt = 0;
-  currentSessionTitle = 'New chat';
-  sessionTitleChip.textContent = 'New chat';
-  currentSessionWorkspaceDir = settings?.workspaceDir || currentSessionWorkspaceDir;
+  currentSessionTitle = 'New thread';
+  sessionTitleChip.textContent = 'New thread';
+  const activeProj = threadState.projects.find((p) => p.id === threadState.activeProjectId);
+  currentSessionWorkspaceDir = activeProj?.path || settings?.workspaceDir || currentSessionWorkspaceDir;
+  isStreaming = false;
+  isCancelling = false;
   messagesView.innerHTML = '';
   messagesView.classList.add('hidden');
   welcomeView.classList.remove('hidden');
   renderAttachments();
   updateUndoRedoButtons();
+  updateSendButton();
+  setLiveStatus(false, 'idle', 'Ready');
   renderHeaderAndPickers();
+  renderWorktreeToggle();
   void refreshGitGlance();
+  if (terminalOpen) {
+    void terminalDrawerHandle?.bindThread('draft', currentSessionWorkspaceDir, null);
+  }
   await window.agentOverlay.resetSession();
 }
 
@@ -1817,6 +2052,28 @@ function appendDesktopActionsCard(
 }
 
 function handleStreamEvent(ev: StreamEvent): void {
+  // Isolate background thread deltas so the visible thread stage stays uncorrupted
+  const activeTid = currentSessionId || null;
+  if (ev.threadId && ev.threadId !== activeTid) {
+    if (ev.type === 'permission_request') {
+      if (settings.soundCues) playAttentionChime();
+      void window.agentOverlay.flashAttention();
+      void window.agentOverlay.notifyBackground('Approval Needed (Background Thread)', ev.request.toolTitle);
+    } else if (ev.type === 'elicitation_request') {
+      if (settings.soundCues) playAttentionChime();
+      void window.agentOverlay.flashAttention();
+      void window.agentOverlay.notifyBackground('Question in Background Thread', ev.request.message);
+    } else if (ev.type === 'done' && !window.location.search.includes('audit=1')) {
+      if (settings.soundCues) playDoneChime();
+      const bgThread = threadState.threads.find((t) => t.id === ev.threadId);
+      void window.agentOverlay.notifyBackground(
+        bgThread?.title || 'Background Thread Ready',
+        'Finished in background.',
+      );
+    }
+    return;
+  }
+
   switch (ev.type) {
     case 'catalog':
       catalog = ev.catalog;
@@ -2054,7 +2311,7 @@ function handleStreamEvent(ev: StreamEvent): void {
             btn.disabled = true;
           });
           b.textContent = `${opt.name} ✓`;
-          void window.agentOverlay.respondPermission(req.requestId, opt.optionId);
+          void window.agentOverlay.respondPermission(req.requestId, opt.optionId, ev.threadId);
         });
         actions.appendChild(b);
       }
@@ -2235,12 +2492,12 @@ function handleStreamEvent(ev: StreamEvent): void {
           }
         }
         disableForm('Answered ✓');
-        void window.agentOverlay.respondElicitation(req.requestId, 'accept', data);
+        void window.agentOverlay.respondElicitation(req.requestId, 'accept', data, ev.threadId);
       });
 
       cancelBtn.addEventListener('click', () => {
         disableForm('Declined');
-        void window.agentOverlay.respondElicitation(req.requestId, 'cancel');
+        void window.agentOverlay.respondElicitation(req.requestId, 'cancel', undefined, ev.threadId);
       });
 
       activeTurn.flowContainer.appendChild(card);
@@ -2358,16 +2615,7 @@ function handleStreamEvent(ev: StreamEvent): void {
           currentSessionIsRemote = true;
         }
         if (currentSessionId && turns.length > 0) {
-          const now = Date.now();
-          currentSessionUpdatedAt = now;
-          void window.agentOverlay.saveSession({
-            id: currentSessionId,
-            title: currentSessionTitle,
-            harness: catalog.harness,
-            workspaceDir: currentSessionWorkspaceDir || settings.workspaceDir,
-            updatedAt: now,
-            turns,
-          });
+          void persistCurrentSession();
         }
         activeTurn = null;
       }
@@ -2921,7 +3169,7 @@ document.getElementById('btn-new-chat')?.addEventListener('click', () => {
   void startNewConversation();
 });
 document.getElementById('btn-history')?.addEventListener('click', () => {
-  void openHistoryModal();
+  setSidebarOpen(!sidebarOpen);
 });
 document.getElementById('btn-settings')?.addEventListener('click', openSettingsModal);
 function cycleVerboseOutputMode(): void {
@@ -2953,11 +3201,29 @@ document.getElementById('btn-app-menu')?.addEventListener('click', (e) => {
     items: [
       {
         id: 'new_chat',
-        title: 'New Conversation',
+        title: 'New Thread',
         detail: 'Ctrl+N',
         icon: 'codicon-add',
         onSelect: () => {
           void startNewConversation();
+        },
+      },
+      {
+        id: 'open_diff',
+        title: 'Diff, Commit & PR Drawer',
+        detail: 'Review changes & ship · Ctrl+D',
+        icon: 'codicon-diff',
+        onSelect: () => {
+          openDiffModal();
+        },
+      },
+      {
+        id: 'toggle_term',
+        title: terminalOpen ? 'Hide Workspace Terminal' : 'Open Workspace Terminal',
+        detail: 'Run shell commands · Ctrl+J',
+        icon: 'codicon-terminal',
+        onSelect: () => {
+          toggleTerminalDrawer();
         },
       },
       {
@@ -3147,6 +3413,37 @@ gitBranchChip.addEventListener('click', () => {
   });
 });
 
+btnThreadsToggle.addEventListener('click', () => {
+  setSidebarOpen(!sidebarOpen);
+});
+
+sidebarBackdrop.addEventListener('click', () => {
+  setSidebarOpen(false, false);
+});
+
+btnTerminal.addEventListener('click', () => {
+  toggleTerminalDrawer();
+});
+
+btnWorktreeToggle.addEventListener('click', async () => {
+  const active = getActiveThreadRecord();
+  if (active && turns.length === 0 && !active.worktree?.enabled) {
+    const res = await window.agentOverlay.enableThreadWorktree(active.id, active.title);
+    if (!res.ok) {
+      showNotice(res.error || 'Could not enable Git worktree.', true);
+    } else if (res.thread) {
+      currentSessionWorkspaceDir = res.thread.workingDir;
+      draftUseWorktree = true;
+      renderWorktreeToggle();
+      void refreshGitGlance();
+      showNotice(`Isolated worktree: ${res.thread.worktree?.branch || 'ready'}`);
+    }
+    return;
+  }
+  draftUseWorktree = !draftUseWorktree;
+  renderWorktreeToggle();
+});
+
 let workspaceResetSeq = 0;
 
 function resetWorkspaceSessionUi(dir: string): void {
@@ -3156,8 +3453,9 @@ function resetWorkspaceSessionUi(dir: string): void {
   currentSessionId = null;
   currentSessionIsRemote = false;
   currentSessionUpdatedAt = 0;
-  currentSessionTitle = 'New chat';
-  sessionTitleChip.textContent = 'New chat';
+  currentSessionTitle = 'New thread';
+  sessionTitleChip.textContent = 'New thread';
+  draftUseWorktree = false;
   turns = [];
   undoStack = [];
   redoStack = [];
@@ -3170,9 +3468,11 @@ function resetWorkspaceSessionUi(dir: string): void {
   void (async () => {
     await refreshHistoryModalList();
     try {
-      const list = await window.agentOverlay.listSessions();
+      const snap = await window.agentOverlay.syncProjectThreads(threadState.activeProjectId);
       if (seq === workspaceResetSeq) {
-        showNotice(`${basename(dir)} · ${list.length} session(s)`);
+        syncThreadsUiFromSnapshot(snap);
+        const count = snap.threads.filter((t) => t.projectId === snap.activeProjectId).length;
+        showNotice(`${basename(dir)} · ${count} thread(s)`);
       }
     } catch {
       // ignore session preload failure on workspace switch
@@ -3319,6 +3619,11 @@ composerInput.addEventListener('keydown', (e) => {
     if (popovers.handleAutocompleteKey(e)) {
       return;
     }
+  }
+  if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
+    e.preventDefault();
+    void submitPrompt(undefined, { backgroundNewThread: true });
+    return;
   }
   if (e.key === 'Enter' && !e.shiftKey) {
     e.preventDefault();
@@ -3517,13 +3822,27 @@ window.addEventListener('keydown', (e) => {
     else openSettingsModal();
     return;
   }
+  if (mod && e.key.toLowerCase() === 'b') {
+    e.preventDefault();
+    setSidebarOpen(!sidebarOpen);
+    return;
+  }
+  if (mod && e.key.toLowerCase() === 'd') {
+    e.preventDefault();
+    const isDiffOpen =
+      !modalBackdrop.classList.contains('hidden') && modalTitle.textContent === 'Workspace Diff Review';
+    if (isDiffOpen) closeModal();
+    else openDiffModal();
+    return;
+  }
+  if (mod && e.key.toLowerCase() === 'j') {
+    e.preventDefault();
+    toggleTerminalDrawer();
+    return;
+  }
   if (mod && e.key.toLowerCase() === 'h') {
     e.preventDefault();
-    const isHistoryOpen =
-      !modalBackdrop.classList.contains('hidden') &&
-      modalTitle.textContent?.includes('Conversation History');
-    if (isHistoryOpen) closeModal();
-    else void openHistoryModal();
+    setSidebarOpen(!sidebarOpen);
     return;
   }
   if (mod && e.key.toLowerCase() === 'n') {
@@ -3580,6 +3899,10 @@ window.addEventListener('keydown', (e) => {
       closeModal();
     } else if (popovers.isOpen()) {
       popovers.close();
+    } else if (sidebarOpen && appShell.clientWidth < 640) {
+      setSidebarOpen(false, false);
+    } else if (terminalOpen) {
+      toggleTerminalDrawer(false);
     } else if (isStreaming) {
       void requestStopGeneration();
     } else {
@@ -5305,11 +5628,88 @@ async function ensureReadyHarnessOrOnboard(): Promise<void> {
 async function bootstrap(): Promise<void> {
   settings = await window.agentOverlay.getSettings();
   currentSessionWorkspaceDir = settings.workspaceDir;
-  catalog = await window.agentOverlay.getCatalog();
-  renderHeaderAndPickers();
+
+  threadsSidebarHandle = createThreadsSidebar(threadsSidebarEl, {
+    onSelectThread: (tid) => void switchToThread(tid),
+    onCreateThread: async (projId) => {
+      await window.agentOverlay.selectProject(projId);
+      await startNewConversation();
+      if (appShell.clientWidth < 640 && sidebarOpen) {
+        setSidebarOpen(false, false);
+      }
+      composerInput.focus();
+    },
+    onAddProject: async () => {
+      const snap = await window.agentOverlay.addProject();
+      syncThreadsUiFromSnapshot(snap);
+      await startNewConversation();
+    },
+    onRemoveProject: async (projId) => {
+      const snap = await window.agentOverlay.removeProject(projId);
+      syncThreadsUiFromSnapshot(snap);
+      if (snap.activeThreadId && snap.activeThreadId !== currentSessionId) {
+        await switchToThread(snap.activeThreadId);
+      } else if (!snap.activeThreadId && currentSessionId) {
+        await startNewConversation();
+      }
+    },
+    onToggleProjectCollapsed: async (projId) => {
+      const snap = await window.agentOverlay.toggleProjectCollapsed(projId);
+      syncThreadsUiFromSnapshot(snap);
+    },
+    onSyncProject: async (projId) => {
+      showNotice('Syncing ACP threads...');
+      const snap = await window.agentOverlay.syncProjectThreads(projId);
+      syncThreadsUiFromSnapshot(snap);
+      showNotice('ACP threads synced.');
+    },
+    onUpdateThread: async (tid, patch) => {
+      await window.agentOverlay.updateThread(tid, patch);
+    },
+    onDeleteThread: async (tid) => {
+      const wasActive = tid === currentSessionId;
+      const snap = await window.agentOverlay.deleteThread(tid, true);
+      syncThreadsUiFromSnapshot(snap);
+      if (wasActive) {
+        if (snap.activeThreadId) {
+          await switchToThread(snap.activeThreadId);
+        } else {
+          await startNewConversation();
+        }
+      }
+      showNotice('Thread deleted');
+    },
+    onCloseDrawer: () => setSidebarOpen(false, true),
+  });
+
+  terminalDrawerHandle = createTerminalDrawer(terminalDrawerEl, {
+    onClose: () => toggleTerminalDrawer(false),
+  });
+
+  window.agentOverlay.onThreadsStateChanged?.((snap) => {
+    syncThreadsUiFromSnapshot(snap);
+  });
+  window.agentOverlay.onTerminalEvent?.((ev) => {
+    terminalDrawerHandle?.handleEvent(ev);
+  });
+
+  threadState = await window.agentOverlay.getThreadsState();
+  syncThreadsUiFromSnapshot(threadState);
+  setSidebarOpen(Boolean(settings.sidebarOpen), false);
+
+  if (threadState.activeThreadId) {
+    await switchToThread(threadState.activeThreadId);
+  } else {
+    catalog = await window.agentOverlay.getCatalog();
+    renderHeaderAndPickers();
+    void refreshGitGlance();
+  }
   updateSendButton();
-  void refreshGitGlance();
   setupSpeechToText();
+
+  if (threadState.activeProjectId) {
+    void window.agentOverlay.syncProjectThreads(threadState.activeProjectId).then(syncThreadsUiFromSnapshot).catch(() => {});
+  }
 
   window.agentOverlay.onUpdateStatus?.((st) => {
     if (st.state === 'available' && st.version) {
@@ -5417,6 +5817,7 @@ function startPeriodicAcpSync(): void {
 window.agentOverlay.onVisibilityChanged?.((visible) => {
   overlayVisible = visible;
   document.body.classList.toggle('overlay-hidden', !visible);
+  threadsSidebarHandle?.setVisibilityState(visible, sidebarOpen);
   if (!visible) {
     stopPeriodicAcpSync();
     if (statusTimerInterval !== null) {

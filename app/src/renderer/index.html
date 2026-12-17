@@ -10,89 +10,79 @@
   </head>
   <body>
     <div id="app-shell">
-      <!-- Top Title Bar -->
-      <header class="title-bar">
-        <div class="title-bar-left">
-          <span class="title-label">CHAT</span>
-          <div id="live-status-pill" class="live-status-pill hidden">
-            <i id="live-status-icon" class="codicon codicon-loading codicon-modifier-spin"></i>
-            <span id="live-status-text">Ready</span>
-            <span id="live-status-timer" class="live-status-timer"></span>
-          </div>
-        </div>
-        <div class="title-bar-actions">
-          <button id="btn-undo-chat" class="icon-btn" title="Local Undo Revert (Git checkpoint · Ctrl+Shift+Z)" disabled>
-            <i class="codicon codicon-arrow-left"></i>
+      <!-- Single Unified T3-Style Topbar -->
+      <header class="topbar">
+        <div class="topbar-left">
+          <button id="btn-threads-toggle" class="icon-btn threads-toggle-btn" title="Toggle Projects &amp; Threads (Ctrl+B)" aria-expanded="false" aria-controls="threads-sidebar">
+            <i class="codicon codicon-layout-sidebar-left"></i>
+            <span id="threads-badge-dot" class="threads-badge-dot hidden"></span>
           </button>
-          <button id="btn-redo-chat" class="icon-btn" title="Local Redo Revert (Ctrl+Shift+Y)" disabled>
-            <i class="codicon codicon-arrow-right"></i>
-          </button>
-          <button id="btn-new-chat" class="icon-btn" title="New Conversation (Ctrl+N)">
-            <i class="codicon codicon-add"></i>
-          </button>
-          <button id="btn-history" class="icon-btn" title="Conversation History (Ctrl+H)">
-            <i class="codicon codicon-history"></i>
-          </button>
-          <button id="btn-settings" class="icon-btn" title="Settings (Ctrl+,)">
-            <i class="codicon codicon-settings-gear"></i>
-          </button>
-          <button id="btn-app-menu" class="icon-btn" title="Menu & Actions">
-            <i class="codicon codicon-menu"></i>
-          </button>
-          <button id="btn-close" class="icon-btn" title="Hide Overlay (Esc / Hotkey)">
-            <i class="codicon codicon-close"></i>
-          </button>
-        </div>
-      </header>
-
-      <!-- Workspace & Harness Subheader -->
-      <div class="sub-header">
-        <div class="sub-header-left">
-          <button id="btn-workspace" class="chip-btn" title="Workspace Folder (Click to change workspace)">
+          <button id="btn-workspace" class="breadcrumb-btn" title="Active project &amp; thread (Click to change project)">
             <i class="codicon codicon-folder"></i>
-            <span id="workspace-name">workspace</span>
+            <span id="workspace-name" class="breadcrumb-proj">workspace</span>
+            <span class="breadcrumb-sep">/</span>
+            <span id="session-title-chip" class="breadcrumb-thread">New thread</span>
           </button>
-        </div>
-        <button id="btn-harness" class="chip-btn" title="Switch ACP Harness">
-          <span id="harness-dot" class="harness-dot"></span>
-          <span id="harness-label">Antigravity</span>
-          <i class="codicon codicon-chevron-down"></i>
-        </button>
-      </div>
-
-      <!-- Compact Operational Strip: Revert Mode, Git Branch Glance, Ghost Mode, Context Budget -->
-      <div class="glance-strip">
-        <div class="glance-left">
-          <button id="btn-revert-mode" class="revert-mode-pill" title="Revert Mode">
-            <i class="codicon codicon-discard"></i>
-            <span id="revert-mode-label">Files+Chat</span>
-          </button>
-          <button id="git-branch-chip" class="git-branch-chip hidden" title="Git branch & uncommitted changes">
+          <button id="git-branch-chip" class="git-branch-chip hidden" title="Review Git diff, commit &amp; PR (Ctrl+D)">
             <i class="codicon codicon-git-branch"></i>
             <span id="git-branch-text"></span>
           </button>
           <span id="ghost-mode-badge" class="ghost-mode-badge hidden" title="Click-through enabled (Ctrl+Alt+G)">
             Ghost
           </span>
-          <span id="session-title-chip" class="session-title-chip" title="Conversation title">New chat</span>
         </div>
-        <div id="context-budget" class="context-budget hidden" title="Context window usage">
-          <span id="context-budget-text">0k</span>
-          <div class="context-budget-track">
-            <div id="context-budget-fill" class="context-budget-fill"></div>
+
+        <div class="topbar-right">
+          <div id="live-status-pill" class="live-status-pill hidden">
+            <i id="live-status-icon" class="codicon codicon-loading codicon-modifier-spin"></i>
+            <span id="live-status-text">Ready</span>
+            <span id="live-status-timer" class="live-status-timer"></span>
           </div>
+          <div id="context-budget" class="context-budget hidden" title="Context window usage">
+            <span id="context-budget-text">0k</span>
+            <div class="context-budget-track">
+              <div id="context-budget-fill" class="context-budget-fill"></div>
+            </div>
+          </div>
+          <button id="btn-harness" class="chip-btn harness-chip" title="Switch ACP Harness">
+            <span id="harness-dot" class="harness-dot"></span>
+            <span id="harness-label">Antigravity</span>
+            <i class="codicon codicon-chevron-down"></i>
+          </button>
+          <button id="btn-undo-chat" class="icon-btn" title="Local Undo Revert (Ctrl+Shift+Z)" disabled>
+            <i class="codicon codicon-discard"></i>
+          </button>
+          <button id="btn-redo-chat" class="icon-btn" title="Local Redo Revert (Ctrl+Shift+Y)" disabled>
+            <i class="codicon codicon-redo"></i>
+          </button>
+          <button id="btn-terminal" class="icon-btn" title="Toggle Workspace Terminal (Ctrl+J)">
+            <i class="codicon codicon-terminal"></i>
+          </button>
+          <button id="btn-new-chat" class="icon-btn" title="New Thread (Ctrl+N)">
+            <i class="codicon codicon-add"></i>
+          </button>
+          <button id="btn-history" class="icon-btn hidden" title="History Drawer (Ctrl+H)">
+            <i class="codicon codicon-history"></i>
+          </button>
+          <button id="btn-settings" class="icon-btn" title="Settings (Ctrl+,)">
+            <i class="codicon codicon-settings-gear"></i>
+          </button>
+          <button id="btn-app-menu" class="icon-btn" title="More Actions &amp; Diffs">
+            <i class="codicon codicon-ellipsis"></i>
+          </button>
+          <button id="btn-close" class="icon-btn" title="Hide Overlay (Esc)">
+            <i class="codicon codicon-close"></i>
+          </button>
         </div>
-      </div>
+      </header>
 
       <!-- Animated Progress Ribbon -->
       <div id="progress-ribbon" class="progress-ribbon hidden">
         <div class="progress-ribbon-bar"></div>
       </div>
 
-      <!-- Transient Revert / Action Toast -->
+      <!-- Transient Toast & Error Banner -->
       <div id="notice-toast" class="notice-toast hidden"></div>
-
-      <!-- Error / Status Notice Banner -->
       <div id="harness-banner" class="harness-banner hidden">
         <i class="codicon codicon-warning"></i>
         <div class="harness-banner-body">
@@ -102,136 +92,153 @@
         <button id="btn-retry-warmup" class="mini-action-btn">Retry</button>
       </div>
 
-      <!-- Main Chat Viewport -->
-      <main id="chat-viewport" class="chat-viewport">
-        <!-- Welcome State -->
-        <section id="welcome-view" class="welcome-view">
-          <div class="welcome-hero">
-            <div class="welcome-emblem">
-              <i class="codicon codicon-terminal"></i>
-            </div>
-            <h1 class="welcome-title">Build with agent</h1>
-            <p class="welcome-subtitle">
-              Screen-aware ACP coding sidebar. Mention <code>@file</code>, <code>@screen</code>,
-              or press <code>Ctrl+.</code> to pick a model.
-            </p>
-            <div class="starter-prompts">
-              <button class="starter-card" data-prompt="@screen What am I looking at? Suggest next steps.">
-                <i class="codicon codicon-device-camera"></i>
-                <span>Inspect live screen with <code>@screen</code></span>
-              </button>
-              <button class="starter-card" data-prompt="Summarize this workspace architecture and entry points.">
-                <i class="codicon codicon-folder-library"></i>
-                <span>Explore current workspace files</span>
-              </button>
-              <button class="starter-card" data-prompt="/review ">
-                <i class="codicon codicon-code"></i>
-                <span>Review code or recent changes</span>
-              </button>
-            </div>
-          </div>
-        </section>
+      <!-- Workspace Body: Adaptive Left Threads Rail/Drawer + Active Thread Stage -->
+      <div id="workspace-body" class="workspace-body">
+        <div id="sidebar-backdrop" class="sidebar-backdrop"></div>
+        <aside id="threads-sidebar" class="threads-sidebar" aria-label="Projects and Threads"></aside>
 
-        <!-- Messages List -->
-        <section id="messages-view" class="messages-view hidden"></section>
+        <div id="thread-stage" class="thread-stage">
+          <main id="chat-viewport" class="chat-viewport">
+            <section id="welcome-view" class="welcome-view">
+              <div class="welcome-hero">
+                <h1 class="welcome-title">
+                  <i class="codicon codicon-sparkle welcome-title-icon"></i>
+                  <span>Build in parallel</span>
+                </h1>
+                <p class="welcome-subtitle">
+                  Run threads across projects or isolated Git worktrees. Press
+                  <code>Ctrl+B</code> for threads, <code>Ctrl+J</code> for terminal,
+                  <code>Ctrl+D</code> for diffs, or <code>Ctrl+Enter</code> to queue a new task.
+                </p>
+                <div class="starter-prompts">
+                  <button class="starter-card" data-prompt="@screen What am I looking at? Suggest next steps.">
+                    <i class="codicon codicon-device-camera"></i>
+                    <span>Inspect live screen with <code>@screen</code></span>
+                  </button>
+                  <button class="starter-card" data-prompt="Summarize this workspace architecture and entry points.">
+                    <i class="codicon codicon-folder-library"></i>
+                    <span>Explore current project architecture</span>
+                  </button>
+                  <button class="starter-card" data-prompt="/review ">
+                    <i class="codicon codicon-git-compare"></i>
+                    <span>Review uncommitted changes</span>
+                  </button>
+                </div>
+              </div>
+            </section>
 
-        <button id="btn-scroll-bottom" class="scroll-bottom-btn hidden" title="Scroll to bottom">
-          <i class="codicon codicon-arrow-down"></i>
-        </button>
-      </main>
+            <section id="messages-view" class="messages-view hidden"></section>
 
-      <!-- Floating Autocomplete / Popovers Container -->
-      <div id="popover-layer"></div>
-
-      <!-- Queued Follow-Up Card -->
-      <div id="queued-banner" class="queued-banner hidden">
-        <div class="queued-top">
-          <span class="queued-badge"><i class="codicon codicon-clock"></i> Queued</span>
-          <span id="queued-preview" class="queued-preview"></span>
-        </div>
-        <div class="queued-actions">
-          <button id="btn-queued-steer" type="button" class="mini-action-btn">Steer Now</button>
-          <button id="btn-queued-edit" type="button" class="mini-action-btn">Edit</button>
-          <button id="btn-queued-cancel" type="button" class="mini-action-btn">Cancel</button>
-        </div>
-      </div>
-
-      <!-- Clipboard Companion Quick Actions -->
-      <div id="clipboard-actions-bar" class="clipboard-actions-bar hidden">
-        <span class="clipboard-actions-label"><i class="codicon codicon-clippy"></i> Clipboard</span>
-        <button type="button" class="mini-action-btn" data-clip-action="Explain">Explain</button>
-        <button type="button" class="mini-action-btn" data-clip-action="Summarize">Summarize</button>
-        <button type="button" class="mini-action-btn" data-clip-action="Translate">Translate</button>
-        <button type="button" class="mini-action-btn" data-clip-action="Fix">Fix</button>
-        <button id="btn-clip-close" type="button" class="icon-btn" title="Dismiss">
-          <i class="codicon codicon-close"></i>
-        </button>
-      </div>
-
-      <!-- Unified Composer Card -->
-      <footer class="composer-wrap">
-        <div id="composer-card" class="composer-card">
-          <div class="composer-top-row">
-            <button id="btn-add-context" class="add-context-btn" title="Attach file, clipboard, or screen">
-              <i class="codicon codicon-add"></i>
-              <span>Context</span>
+            <button id="btn-scroll-bottom" class="scroll-bottom-btn hidden" title="Scroll to bottom">
+              <i class="codicon codicon-arrow-down"></i>
             </button>
-            <div id="attachments-row" class="attachments-row"></div>
-          </div>
+          </main>
 
-          <div id="live-voice-preview" class="live-voice-preview hidden">
-            <i class="codicon codicon-mic voice-dot"></i>
-            <span id="live-voice-committed" class="voice-committed"></span>
-            <span id="live-voice-interim" class="voice-interim"></span>
-          </div>
+          <!-- Collapsible Workspace Terminal Drawer -->
+          <section id="terminal-drawer" class="terminal-drawer hidden" aria-label="Workspace Terminal"></section>
 
-          <textarea
-            id="composer-input"
-            class="composer-input composer-textarea"
-            rows="1"
-            placeholder="Ask anything, Ctrl+V image, @ to mention, / for commands"
-          ></textarea>
+          <!-- Floating Autocomplete / Popovers Container -->
+          <div id="popover-layer"></div>
 
-          <div class="composer-bottom-row">
-            <div class="composer-pickers">
-              <button id="btn-mode-picker" class="picker-btn" title="Agent mode">
-                <span id="mode-label">Default</span>
-                <i class="codicon codicon-chevron-down"></i>
-              </button>
-
-              <button id="btn-model-picker" class="picker-btn" title="Select Model (Ctrl+.)">
-                <i id="model-loading-spinner" class="codicon codicon-loading codicon-modifier-spin hidden"></i>
-                <span id="model-label">Loading...</span>
-                <i class="codicon codicon-chevron-down"></i>
-              </button>
-
-              <button id="btn-effort-picker" class="picker-btn hidden" title="Thinking / Reasoning Effort">
-                <i class="codicon codicon-sparkle"></i>
-                <span id="effort-label">Medium</span>
-                <i class="codicon codicon-chevron-down"></i>
-              </button>
+          <!-- Queued Follow-Up Card -->
+          <div id="queued-banner" class="queued-banner hidden">
+            <div class="queued-top">
+              <span class="queued-badge"><i class="codicon codicon-clock"></i> Queued</span>
+              <span id="queued-preview" class="queued-preview"></span>
             </div>
-
-            <div class="composer-actions">
-              <button id="btn-clipboard-companion" class="icon-btn" title="Grab Clipboard / Selection (Ctrl+Alt+Q)">
-                <i class="codicon codicon-clippy"></i>
-              </button>
-              <button id="btn-pin-screen" class="icon-btn" title="Pin live @screen on every prompt">
-                <i class="codicon codicon-eye"></i>
-              </button>
-              <button id="btn-clear-markup" class="icon-btn hidden" title="Clear screen annotations">
-                <i class="codicon codicon-clear-all"></i>
-              </button>
-              <button id="btn-mic" class="icon-btn mic-btn" title="Voice Input (Alt+M / Ctrl+Shift+M)">
-                <i id="mic-icon" class="codicon codicon-mic"></i>
-              </button>
-              <button id="btn-send" class="send-btn" title="Send (Enter)">
-                <i id="send-icon" class="codicon codicon-arrow-up"></i>
-              </button>
+            <div class="queued-actions">
+              <button id="btn-queued-steer" type="button" class="mini-action-btn">Steer Now</button>
+              <button id="btn-queued-edit" type="button" class="mini-action-btn">Edit</button>
+              <button id="btn-queued-cancel" type="button" class="mini-action-btn">Cancel</button>
             </div>
           </div>
+
+          <!-- Clipboard Companion Quick Actions -->
+          <div id="clipboard-actions-bar" class="clipboard-actions-bar hidden">
+            <span class="clipboard-actions-label"><i class="codicon codicon-clippy"></i> Clipboard</span>
+            <button type="button" class="mini-action-btn" data-clip-action="Explain">Explain</button>
+            <button type="button" class="mini-action-btn" data-clip-action="Summarize">Summarize</button>
+            <button type="button" class="mini-action-btn" data-clip-action="Translate">Translate</button>
+            <button type="button" class="mini-action-btn" data-clip-action="Fix">Fix</button>
+            <button id="btn-clip-close" type="button" class="icon-btn" title="Dismiss">
+              <i class="codicon codicon-close"></i>
+            </button>
+          </div>
+
+          <!-- Unified Composer Card -->
+          <footer class="composer-wrap">
+            <div id="composer-card" class="composer-card">
+              <div class="composer-top-row">
+                <button id="btn-add-context" class="add-context-btn" title="Attach file, clipboard, or screen">
+                  <i class="codicon codicon-add"></i>
+                  <span>Context</span>
+                </button>
+                <button id="btn-worktree-toggle" class="worktree-toggle-pill" title="Run this thread in local folder or isolated Git worktree">
+                  <i class="codicon codicon-git-branch"></i>
+                  <span id="worktree-toggle-label">Local</span>
+                </button>
+                <button id="btn-revert-mode" class="revert-mode-pill" title="Checkpoint revert mode">
+                  <i class="codicon codicon-history"></i>
+                  <span id="revert-mode-label">Files+Chat</span>
+                </button>
+                <div id="attachments-row" class="attachments-row"></div>
+              </div>
+
+              <div id="live-voice-preview" class="live-voice-preview hidden">
+                <i class="codicon codicon-mic voice-dot"></i>
+                <span id="live-voice-committed" class="voice-committed"></span>
+                <span id="live-voice-interim" class="voice-interim"></span>
+              </div>
+
+              <textarea
+                id="composer-input"
+                class="composer-input composer-textarea"
+                rows="1"
+                placeholder="Ask anything · Enter send · Ctrl+Enter run in new background thread · @file · /cmd"
+              ></textarea>
+
+              <div class="composer-bottom-row">
+                <div class="composer-pickers">
+                  <button id="btn-mode-picker" class="picker-btn" title="Agent mode">
+                    <span id="mode-label">Default</span>
+                    <i class="codicon codicon-chevron-down"></i>
+                  </button>
+
+                  <button id="btn-model-picker" class="picker-btn" title="Select Model (Ctrl+.)">
+                    <i id="model-loading-spinner" class="codicon codicon-loading codicon-modifier-spin hidden"></i>
+                    <span id="model-label">Loading...</span>
+                    <i class="codicon codicon-chevron-down"></i>
+                  </button>
+
+                  <button id="btn-effort-picker" class="picker-btn hidden" title="Thinking / Reasoning Effort">
+                    <i class="codicon codicon-sparkle"></i>
+                    <span id="effort-label">Medium</span>
+                    <i class="codicon codicon-chevron-down"></i>
+                  </button>
+                </div>
+
+                <div class="composer-actions">
+                  <button id="btn-clipboard-companion" class="icon-btn" title="Grab Clipboard / Selection (Ctrl+Alt+Q)">
+                    <i class="codicon codicon-clippy"></i>
+                  </button>
+                  <button id="btn-pin-screen" class="icon-btn" title="Pin live @screen on every prompt">
+                    <i class="codicon codicon-eye"></i>
+                  </button>
+                  <button id="btn-clear-markup" class="icon-btn hidden" title="Clear screen annotations">
+                    <i class="codicon codicon-clear-all"></i>
+                  </button>
+                  <button id="btn-mic" class="icon-btn mic-btn" title="Voice Input (Alt+M / Ctrl+Shift+M)">
+                    <i id="mic-icon" class="codicon codicon-mic"></i>
+                  </button>
+                  <button id="btn-send" class="send-btn" title="Send (Enter) · Send &amp; New Thread (Ctrl+Enter)">
+                    <i id="send-icon" class="codicon codicon-arrow-up"></i>
+                  </button>
+                </div>
+              </div>
+            </div>
+          </footer>
         </div>
-      </footer>
+      </div>
 
       <!-- Drag & Drop Overlay -->
       <div id="drop-overlay" class="drop-overlay hidden">
@@ -241,7 +248,7 @@
         </div>
       </div>
 
-      <!-- Full-Overlay Slide-in Drawer (Settings / History / Diffs) -->
+      <!-- Slide-in Drawer (Diffs / Settings / Voice / History) -->
       <div id="modal-backdrop" class="modal-backdrop hidden">
         <div id="modal-panel" class="modal-panel">
           <div class="modal-header">
@@ -254,7 +261,7 @@
         </div>
       </div>
 
-      <!-- Native Context Preview & Lightbox Modal (Modern Web Guidance: <dialog>, closedby="any", 2D panning) -->
+      <!-- Native Context Preview & Lightbox Modal -->
       <dialog id="context-preview-dialog" class="context-preview-dialog" closedby="any" aria-labelledby="preview-dialog-title">
         <div class="preview-dialog-shell">
           <div class="preview-dialog-header">
