@@ -584,16 +584,19 @@ export function renderTabbedSettingsDrawer(opts: {
         <div class="settings-section-card">
           <div class="settings-section-title">Overlay-Only Shortcuts (Active When Chat Focused)</div>
           <div class="shortcut-grid">
+            <div class="shortcut-row"><span>Toggle Projects &amp; Threads</span><code>Ctrl+B / Ctrl+H</code></div>
+            <div class="shortcut-row"><span>Send in Background Thread</span><code>Ctrl+Enter</code></div>
+            <div class="shortcut-row"><span>Toggle Workspace Terminal</span><code>Ctrl+J</code></div>
+            <div class="shortcut-row"><span>Diff, Commit &amp; Push Drawer</span><code>Ctrl+D</code></div>
             <div class="shortcut-row"><span>Voice Input (Mic Start / Stop)</span><code>Alt+M / Ctrl+Shift+M</code></div>
-            <div class="shortcut-row"><span>New Conversation</span><code>Ctrl+N</code></div>
-            <div class="shortcut-row"><span>Conversation History</span><code>Ctrl+H</code></div>
+            <div class="shortcut-row"><span>New Thread</span><code>Ctrl+N</code></div>
             <div class="shortcut-row"><span>Open / Close Settings</span><code>Ctrl+,</code></div>
             <div class="shortcut-row"><span>Model Picker</span><code>Ctrl+.</code></div>
             <div class="shortcut-row"><span>Cycle Verbose Output</span><code>Ctrl+Shift+V</code></div>
             <div class="shortcut-row"><span>Focus Composer</span><code>Ctrl+L</code></div>
             <div class="shortcut-row"><span>Paste Clipboard Image</span><code>Ctrl+V</code></div>
             <div class="shortcut-row"><span>Local Undo / Redo Revert</span><code>Ctrl+Shift+Z / Y</code></div>
-            <div class="shortcut-row"><span>Cancel Mic / Stop Stream / Hide</span><code>Esc</code></div>
+            <div class="shortcut-row"><span>Cancel / Close / Hide</span><code>Esc</code></div>
           </div>
         </div>
         <div class="settings-section-card">

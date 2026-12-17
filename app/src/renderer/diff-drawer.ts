@@ -87,6 +87,96 @@ export async function renderGitDiffDrawer(opts: {
   topBar.append(branchEl, topActions);
   opts.container.appendChild(topBar);
 
+  // Compact T3 Code–style Git Commit / Push / PR action bar
+  const gitShipCard = document.createElement('div');
+  gitShipCard.className = 'diff-ship-card';
+  const shipRow = document.createElement('div');
+  shipRow.className = 'diff-ship-row';
+
+  const commitInp = document.createElement('input');
+  commitInp.type = 'text';
+  commitInp.className = 'field-input diff-commit-input';
+  commitInp.placeholder = 'Commit message...';
+
+  const commitBtn = document.createElement('button');
+  commitBtn.type = 'button';
+  commitBtn.className = 'mini-action-btn primary';
+  commitBtn.textContent = 'Commit';
+  commitBtn.disabled = report.files.length === 0;
+
+  const pushBtn = document.createElement('button');
+  pushBtn.type = 'button';
+  pushBtn.className = 'mini-action-btn';
+  pushBtn.textContent = 'Push';
+
+  const prBtn = document.createElement('button');
+  prBtn.type = 'button';
+  prBtn.className = 'mini-action-btn';
+  prBtn.textContent = 'Create PR';
+
+  const shipStatus = document.createElement('div');
+  shipStatus.className = 'diff-ship-status hidden';
+
+  const setShipStatus = (msg: string, ok: boolean, prUrl?: string) => {
+    shipStatus.classList.remove('hidden');
+    shipStatus.style.color = ok ? 'var(--success)' : 'var(--danger)';
+    if (prUrl) {
+      shipStatus.innerHTML = `${escapeHtmlText(msg)} <button type="button" class="mini-action-btn" id="btn-open-pr-url">Open PR</button>`;
+      shipStatus.querySelector('#btn-open-pr-url')?.addEventListener('click', () => {
+        void window.agentOverlay.openExternal(prUrl);
+      });
+    } else {
+      shipStatus.textContent = msg;
+    }
+  };
+
+  commitBtn.addEventListener('click', async () => {
+    const msg = commitInp.value.trim();
+    if (!msg) {
+      commitInp.focus();
+      setShipStatus('Enter a commit message first.', false);
+      return;
+    }
+    commitBtn.disabled = true;
+    commitBtn.textContent = 'Committing...';
+    const res = await window.agentOverlay.commitGitChanges(opts.workspaceDir, msg);
+    commitBtn.textContent = 'Commit';
+    if (res.ok) {
+      commitInp.value = '';
+      opts.onNotice(res.message);
+      await opts.onRestored();
+      await renderGitDiffDrawer({ ...opts, initialFile: undefined });
+    } else {
+      commitBtn.disabled = false;
+      setShipStatus(res.message, false);
+    }
+  });
+
+  pushBtn.addEventListener('click', async () => {
+    pushBtn.disabled = true;
+    pushBtn.textContent = 'Pushing...';
+    const res = await window.agentOverlay.pushGitBranch(opts.workspaceDir);
+    pushBtn.disabled = false;
+    pushBtn.textContent = 'Push';
+    setShipStatus(res.message, res.ok);
+    if (res.ok) opts.onNotice(res.message);
+  });
+
+  prBtn.addEventListener('click', async () => {
+    const title = commitInp.value.trim() || `Changes from ${report.branch || 'branch'}`;
+    prBtn.disabled = true;
+    prBtn.textContent = 'Creating PR...';
+    const res = await window.agentOverlay.createGitPullRequest(opts.workspaceDir, title);
+    prBtn.disabled = false;
+    prBtn.textContent = 'Create PR';
+    setShipStatus(res.message, res.ok, res.prUrl);
+    if (res.ok) opts.onNotice(res.message);
+  });
+
+  shipRow.append(commitInp, commitBtn, pushBtn, prBtn);
+  gitShipCard.append(shipRow, shipStatus);
+  opts.container.appendChild(gitShipCard);
+
   if (report.files.length === 0) {
     const clean = document.createElement('div');
     clean.className = 'diff-empty';
