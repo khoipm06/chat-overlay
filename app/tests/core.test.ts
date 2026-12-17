@@ -67,6 +67,16 @@ import {
   isUnixSocketAlive,
   parseKscreenVirtualSize,
 } from '../src/main/mcp-computer-use';
+import { TerminalManager } from '../src/main/terminal-manager';
+import { ThreadManager } from '../src/main/thread-manager';
+import {
+  commitWorkspaceChanges,
+  createThreadWorktree,
+  getRepoRootAndBranch,
+  isGitRepo,
+  listGitWorktrees,
+  removeThreadWorktree,
+} from '../src/main/worktree-manager';
 import {
   cleanAudioMimeType,
   clearCloudSpeechKey,
@@ -1979,6 +1989,179 @@ describe('ACP question tool, shell output & settings updates', () => {
       expect(listed.sessions.map((s) => s.id).sort()).toEqual(['ses_dup', 'ses_link', 'ses_real']);
       expect(listed.sessions.find((s) => s.id === 'ses_dup')?.title).toBe('Newer Title');
     } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('T3 Code workspace: worktree, terminal, and parallel thread managers', () => {
+  it('creates, commits inside, lists, and removes isolated thread Git worktrees', async () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'co-wt-'));
+    const dataHome = path.join(tmpRoot, 'xdg-data');
+    const repoDir = path.join(tmpRoot, 'repo');
+    fs.mkdirSync(repoDir, { recursive: true });
+    const prevDataHome = process.env.XDG_DATA_HOME;
+    process.env.XDG_DATA_HOME = dataHome;
+
+    try {
+      execFileSync('git', ['init'], { cwd: repoDir });
+      execFileSync('git', ['config', 'user.name', 'Test User'], { cwd: repoDir });
+      execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: repoDir });
+      fs.writeFileSync(path.join(repoDir, 'README.md'), '# hello\n', 'utf8');
+      execFileSync('git', ['add', 'README.md'], { cwd: repoDir });
+      execFileSync('git', ['commit', '-m', 'chore: init'], { cwd: repoDir });
+
+      expect(await isGitRepo(repoDir)).toBe(true);
+      const rootInfo = await getRepoRootAndBranch(repoDir);
+      expect(rootInfo?.root).toBe(path.resolve(repoDir));
+      expect(rootInfo?.branch).toBeTruthy();
+
+      const wt = await createThreadWorktree(repoDir, 'thr_abc123', 'Fix auth flow');
+      expect(wt.ok).toBe(true);
+      expect(wt.path).toBeTruthy();
+      expect(wt.branch?.startsWith('chat/')).toBe(true);
+      expect(wt.path && !wt.path.startsWith(path.resolve(repoDir))).toBe(true);
+      expect(fs.existsSync(wt.path!)).toBe(true);
+
+      const listed = await listGitWorktrees(repoDir);
+      expect(listed.length).toBeGreaterThanOrEqual(2);
+      expect(listed.some((e) => e.branch === wt.branch)).toBe(true);
+
+      fs.writeFileSync(path.join(wt.path!, 'feature.txt'), 'isolated change\n', 'utf8');
+      const commitRes = await commitWorkspaceChanges(wt.path!, 'feat: add isolated feature');
+      expect(commitRes.ok).toBe(true);
+      expect(commitRes.commitSha).toBeTruthy();
+      const headMsg = execFileSync('git', ['-C', wt.path!, 'log', '-1', '--pretty=%s'], {
+        encoding: 'utf8',
+      }).trim();
+      expect(headMsg).toBe('feat: add isolated feature');
+
+      const rmRes = await removeThreadWorktree(repoDir, wt.path!, wt.branch);
+      expect(rmRes.ok).toBe(true);
+      expect(fs.existsSync(wt.path!)).toBe(false);
+    } finally {
+      if (prevDataHome === undefined) delete process.env.XDG_DATA_HOME;
+      else process.env.XDG_DATA_HOME = prevDataHome;
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('captures output, persists cd state, and clears thread terminals cleanly', async () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'co-term-'));
+    const subDir = path.join(tmpRoot, 'sub');
+    fs.mkdirSync(subDir, { recursive: true });
+    const term = new TerminalManager();
+    const events: Array<{ type: string; data?: string; exitCode?: number; cwd?: string }> = [];
+
+    try {
+      await new Promise<void>((resolve) => {
+        term.runCommand('thr_1', tmpRoot, 'echo hello-t3', (ev) => {
+          events.push(ev);
+          if (ev.type === 'exit') resolve();
+        });
+      });
+      const snapAfterEcho = term.getState('thr_1', tmpRoot);
+      expect(snapAfterEcho.output).toContain('hello-t3');
+      expect(snapAfterEcho.running).toBe(false);
+      expect(events.some((e) => e.type === 'exit' && e.exitCode === 0)).toBe(true);
+
+      term.runCommand('thr_1', tmpRoot, 'cd sub', (ev) => events.push(ev));
+      expect(term.getState('thr_1', tmpRoot).cwd).toBe(path.resolve(subDir));
+
+      const cleared = term.clearOutput('thr_1', tmpRoot);
+      expect(cleared.output).toBe('');
+    } finally {
+      term.disposeAll();
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('migrates legacy sessions and manages multi-project threads lifecycle', async () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'co-tm-'));
+    const cfgHome = path.join(tmpRoot, 'xdg-config');
+    const wsA = path.join(tmpRoot, 'proj-alpha');
+    const wsB = path.join(tmpRoot, 'proj-beta');
+    fs.mkdirSync(wsA, { recursive: true });
+    fs.mkdirSync(wsB, { recursive: true });
+    const coCfgDir = path.join(cfgHome, 'chat-overlay');
+    const sessionsDir = path.join(coCfgDir, 'sessions');
+    fs.mkdirSync(sessionsDir, { recursive: true });
+
+    const prevCfgHome = process.env.XDG_CONFIG_HOME;
+    process.env.XDG_CONFIG_HOME = cfgHome;
+
+    try {
+      const legacyId = 'ses_legacy_1';
+      fs.writeFileSync(
+        path.join(coCfgDir, 'sessions_index.json'),
+        JSON.stringify([
+          {
+            id: legacyId,
+            title: 'Legacy Session',
+            updatedAt: 1_700_000_000_000,
+            harness: 'opencode',
+            workspaceDir: wsA,
+            turnCount: 1,
+            isRemote: true,
+          },
+        ]),
+        'utf8',
+      );
+      fs.writeFileSync(
+        path.join(sessionsDir, `${legacyId}.json`),
+        JSON.stringify([
+          {
+            id: 'turn_1',
+            userText: 'hi',
+            assistantMarkdown: 'hello back',
+            thinkingText: '',
+            thinkingDurationMs: 0,
+            tools: [],
+            status: 'done',
+            timestamp: 1_700_000_000_000,
+          },
+        ]),
+        'utf8',
+      );
+
+      const baseSettings = { ...defaultSettings(), workspaceDir: wsA };
+      const tm = new ThreadManager(baseSettings, {
+        onStreamEvent: () => {},
+        onStateChanged: () => {},
+        onMarkupAnnotations: () => {},
+      });
+
+      const initial = tm.getState();
+      expect(initial.projects.some((p) => p.path === path.resolve(wsA))).toBe(true);
+      expect(initial.threads.some((t) => t.id === legacyId && t.title === 'Legacy Session')).toBe(true);
+      expect(tm.loadThreadTurns(legacyId).length).toBe(1);
+
+      const projB = tm.addProject(wsB);
+      expect(projB.name).toBe('proj-beta');
+      expect(tm.getState().activeProjectId).toBe(projB.id);
+
+      const created = await tm.createThread(
+        { projectId: projB.id, title: 'Beta Thread' },
+        baseSettings,
+      );
+      expect(created.projectId).toBe(projB.id);
+
+      const updated = await tm.updateThread(created.id, {
+        title: 'Renamed Beta',
+        pinned: true,
+        lifecycle: 'settled',
+      });
+      expect(updated?.title).toBe('Renamed Beta');
+      expect(updated?.pinned).toBe(true);
+      expect(updated?.lifecycle).toBe('settled');
+
+      const afterDelete = await tm.deleteThread(created.id, false);
+      expect(afterDelete.threads.some((t) => t.id === created.id)).toBe(false);
+
+      tm.disposeAll();
+    } finally {
+      if (prevCfgHome === undefined) delete process.env.XDG_CONFIG_HOME;
+      else process.env.XDG_CONFIG_HOME = prevCfgHome;
       fs.rmSync(tmpRoot, { recursive: true, force: true });
     }
   });
