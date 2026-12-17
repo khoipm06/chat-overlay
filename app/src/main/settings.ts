@@ -130,6 +130,7 @@ export function defaultSettings(): AppSettings {
     opacity: 1,
     fontSize: 13,
     edge: 'right',
+    sidebarOpen: false,
     widthPreset: 'wide_25',
     heightPreset: 'balanced_78',
     launchAtLogin: false,
@@ -311,7 +312,7 @@ export function normalizeWorkspacePath(dir: string | undefined | null): string {
 
 const MAX_INLINE_DATA_URL_CHARS = 48 * 1024;
 
-function stripLargeTurnBlobs(turns: StoredTurn[]): StoredTurn[] {
+export function stripLargeTurnBlobs(turns: StoredTurn[]): StoredTurn[] {
   return turns.map((turn) => ({
     ...turn,
     attachments: (turn.attachments || []).map((att) => {
@@ -329,7 +330,7 @@ function stripLargeTurnBlobs(turns: StoredTurn[]): StoredTurn[] {
   }));
 }
 
-function writeAtomicJson(target: string, data: unknown): void {
+export function writeAtomicJson(target: string, data: unknown): void {
   fs.mkdirSync(path.dirname(target), { recursive: true });
   const tmp = `${target}.${process.pid}.tmp`;
   fs.writeFileSync(tmp, JSON.stringify(data), 'utf8');

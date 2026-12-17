@@ -465,6 +465,7 @@ export interface AppSettings {
   opacity: number;
   fontSize: number;
   edge: 'right' | 'left';
+  sidebarOpen?: boolean;
   widthPreset: WidthPreset;
   heightPreset: HeightPreset;
   launchAtLogin: boolean;
@@ -559,7 +560,7 @@ export type StreamPhase =
   | 'retrying'
   | 'idle';
 
-export type StreamEvent =
+export type StreamEvent = (
   | { type: 'status'; phase: StreamPhase; label: string }
   | { type: 'catalog'; catalog: SessionCatalog }
   | { type: 'thinking_delta'; text: string; messageId?: string }
@@ -596,4 +597,79 @@ export type StreamEvent =
     }
   | { type: 'desktop_actions'; actions: DesktopAction[] }
   | { type: 'error'; message: string }
-  | { type: 'done'; stopReason?: string };
+  | { type: 'done'; stopReason?: string }
+) & { threadId?: string };
+
+export interface ProjectEntry {
+  id: string;
+  name: string;
+  path: string;
+  addedAt: number;
+  lastUsedAt: number;
+  pinned?: boolean;
+  collapsed?: boolean;
+}
+
+export type ThreadStatus = 'idle' | 'working' | 'waiting_approval' | 'done' | 'error';
+
+export type ThreadLifecycle = 'active' | 'settled';
+
+export interface ThreadWorktreeInfo {
+  enabled: boolean;
+  branch: string;
+  path: string;
+  baseBranch?: string;
+}
+
+export interface ThreadRecord {
+  id: string;
+  title: string;
+  projectId: string;
+  projectPath: string;
+  workingDir: string;
+  harness: HarnessKind;
+  model?: string;
+  remoteSessionId?: string | null;
+  worktree?: ThreadWorktreeInfo | null;
+  pinned: boolean;
+  lifecycle: ThreadLifecycle;
+  status: ThreadStatus;
+  unread: boolean;
+  busyStartedAt?: number | null;
+  statusLabel?: string;
+  updatedAt: number;
+  createdAt: number;
+  turnCount: number;
+  turns?: StoredTurn[];
+  isRemote?: boolean;
+}
+
+export interface ThreadStateSnapshot {
+  projects: ProjectEntry[];
+  threads: ThreadRecord[];
+  activeProjectId: string | null;
+  activeThreadId: string | null;
+}
+
+export interface GitActionResult {
+  ok: boolean;
+  message: string;
+  commitSha?: string;
+  prUrl?: string;
+}
+
+export interface TerminalEvent {
+  threadId: string;
+  type: 'data' | 'exit' | 'status';
+  data?: string;
+  exitCode?: number;
+  running?: boolean;
+  cwd?: string;
+}
+
+export interface TerminalStateSnapshot {
+  cwd: string;
+  running: boolean;
+  output: string;
+  history: string[];
+}
