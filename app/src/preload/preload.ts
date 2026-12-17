@@ -8,6 +8,7 @@ import type {
   DesktopAction,
   DesktopCapabilities,
   FilePreviewResult,
+  GitActionResult,
   GitDiffReport,
   GitGlance,
   HarnessDiagnostic,
@@ -25,6 +26,11 @@ import type {
   SpeechStatus,
   StoredTurn,
   StreamEvent,
+  TerminalEvent,
+  TerminalStateSnapshot,
+  ThreadLifecycle,
+  ThreadRecord,
+  ThreadStateSnapshot,
   WidthPreset,
 } from '../shared/types';
 import type { CaptureKind } from '../main/capture';
@@ -46,12 +52,13 @@ export interface AgentOverlayApi {
   setMode: (modeId: string) => Promise<SessionCatalog>;
   resetSession: () => Promise<SessionCatalog>;
   sendPrompt: (prompt: string, attachments: ChatAttachment[]) => Promise<void>;
-  cancelTurn: () => Promise<void>;
-  respondPermission: (requestId: string, optionId: string | null) => Promise<void>;
+  cancelTurn: (threadId?: string) => Promise<void>;
+  respondPermission: (requestId: string, optionId: string | null, threadId?: string) => Promise<void>;
   respondElicitation: (
     requestId: string,
     action: 'accept' | 'decline' | 'cancel',
     content?: Record<string, unknown>,
+    threadId?: string,
   ) => Promise<void>;
   loadRemoteSession: (sessionId: string) => Promise<{ ok: boolean; turns?: StoredTurn[]; error?: string }>;
   getMentions: (query: string) => Promise<MentionItem[]>;
@@ -77,6 +84,60 @@ export interface AgentOverlayApi {
     filePath: string,
     workspaceDir?: string,
   ) => Promise<{ restored: boolean; message: string }>;
+  commitGitChanges: (cwd: string | undefined, message: string) => Promise<GitActionResult>;
+  pushGitBranch: (cwd?: string) => Promise<GitActionResult>;
+  createGitPullRequest: (cwd: string | undefined, title: string, body?: string) => Promise<GitActionResult>;
+  listGitWorktrees: (dir?: string) => Promise<Array<{ path: string; branch: string; head: string; isMain: boolean }>>;
+  isGitRepo: (dir?: string) => Promise<{ root: string; branch: string } | null>;
+  getThreadsState: () => Promise<ThreadStateSnapshot>;
+  addProject: (dir?: string) => Promise<ThreadStateSnapshot>;
+  selectProject: (projectId: string) => Promise<ThreadStateSnapshot>;
+  removeProject: (projectId: string) => Promise<ThreadStateSnapshot>;
+  toggleProjectCollapsed: (projectId: string) => Promise<ThreadStateSnapshot>;
+  createThread: (opts?: {
+    projectId?: string;
+    harness?: HarnessKind;
+    useWorktree?: boolean;
+    title?: string;
+  }) => Promise<ThreadRecord>;
+  selectThread: (
+    threadId: string,
+  ) => Promise<{ thread: ThreadRecord; turns: StoredTurn[]; catalog: SessionCatalog } | null>;
+  updateThread: (
+    threadId: string,
+    patch: {
+      title?: string;
+      pinned?: boolean;
+      lifecycle?: ThreadLifecycle;
+      harness?: HarnessKind;
+      model?: string;
+    },
+  ) => Promise<ThreadRecord | null>;
+  deleteThread: (threadId: string, removeWorktree?: boolean) => Promise<ThreadStateSnapshot>;
+  syncProjectThreads: (projectId?: string | null) => Promise<ThreadStateSnapshot>;
+  enableThreadWorktree: (
+    threadId: string,
+    label?: string,
+  ) => Promise<{ ok: boolean; error?: string; thread?: ThreadRecord }>;
+  sendThreadPrompt: (opts: {
+    threadId?: string | null;
+    projectId?: string | null;
+    prompt: string;
+    displayPrompt?: string;
+    attachments: ChatAttachment[];
+    useWorktree?: boolean;
+    harness?: HarnessKind;
+    model?: string;
+    checkpointBefore?: string | null;
+    background?: boolean;
+  }) => Promise<ThreadRecord>;
+  saveThreadTurns: (threadId: string, turns: StoredTurn[], title?: string) => Promise<ThreadStateSnapshot>;
+  getTerminalState: (threadId?: string, cwd?: string) => Promise<TerminalStateSnapshot>;
+  runTerminalCommand: (threadId: string | undefined, cwd: string | undefined, command: string) => Promise<TerminalStateSnapshot>;
+  stopTerminalCommand: (threadId?: string) => Promise<boolean>;
+  clearTerminalOutput: (threadId?: string, cwd?: string) => Promise<TerminalStateSnapshot>;
+  onThreadsStateChanged: (cb: (snapshot: ThreadStateSnapshot) => void) => () => void;
+  onTerminalEvent: (cb: (ev: TerminalEvent) => void) => () => void;
   captureCheckpoint: (workspaceDir?: string) => Promise<{
     id: string;
     isGit: boolean;
@@ -168,11 +229,11 @@ const api: AgentOverlayApi = {
   resetSession: () => ipcRenderer.invoke('acp:reset-session'),
   sendPrompt: (prompt, attachments) =>
     ipcRenderer.invoke('acp:send-prompt', prompt, attachments),
-  cancelTurn: () => ipcRenderer.invoke('acp:cancel-turn'),
-  respondPermission: (requestId, optionId) =>
-    ipcRenderer.invoke('acp:respond-permission', requestId, optionId),
-  respondElicitation: (requestId, action, content) =>
-    ipcRenderer.invoke('acp:respond-elicitation', requestId, action, content),
+  cancelTurn: (threadId) => ipcRenderer.invoke('acp:cancel-turn', threadId),
+  respondPermission: (requestId, optionId, threadId) =>
+    ipcRenderer.invoke('acp:respond-permission', requestId, optionId, threadId),
+  respondElicitation: (requestId, action, content, threadId) =>
+    ipcRenderer.invoke('acp:respond-elicitation', requestId, action, content, threadId),
   loadRemoteSession: (sessionId) => ipcRenderer.invoke('sessions:load-remote', sessionId),
   getMentions: (query) => ipcRenderer.invoke('mentions:query', query),
   readClipboardContext: (preferSelection) =>
@@ -203,6 +264,43 @@ const api: AgentOverlayApi = {
     ipcRenderer.invoke('git:diff-report', workspaceDir, targetFile),
   restoreGitFile: (filePath, workspaceDir) =>
     ipcRenderer.invoke('git:restore-file', filePath, workspaceDir),
+  commitGitChanges: (cwd, message) => ipcRenderer.invoke('git:commit', cwd, message),
+  pushGitBranch: (cwd) => ipcRenderer.invoke('git:push', cwd),
+  createGitPullRequest: (cwd, title, body) => ipcRenderer.invoke('git:create-pr', cwd, title, body),
+  listGitWorktrees: (dir) => ipcRenderer.invoke('git:list-worktrees', dir),
+  isGitRepo: (dir) => ipcRenderer.invoke('git:is-repo', dir),
+  getThreadsState: () => ipcRenderer.invoke('threads:get-state'),
+  addProject: (dir) => ipcRenderer.invoke('threads:add-project', dir),
+  selectProject: (projectId) => ipcRenderer.invoke('threads:select-project', projectId),
+  removeProject: (projectId) => ipcRenderer.invoke('threads:remove-project', projectId),
+  toggleProjectCollapsed: (projectId) =>
+    ipcRenderer.invoke('threads:toggle-project-collapsed', projectId),
+  createThread: (opts) => ipcRenderer.invoke('threads:create', opts),
+  selectThread: (threadId) => ipcRenderer.invoke('threads:select', threadId),
+  updateThread: (threadId, patch) => ipcRenderer.invoke('threads:update', threadId, patch),
+  deleteThread: (threadId, removeWorktree) =>
+    ipcRenderer.invoke('threads:delete', threadId, removeWorktree),
+  syncProjectThreads: (projectId) => ipcRenderer.invoke('threads:sync-project', projectId),
+  enableThreadWorktree: (threadId, label) =>
+    ipcRenderer.invoke('threads:enable-worktree', threadId, label),
+  sendThreadPrompt: (opts) => ipcRenderer.invoke('threads:send-prompt', opts),
+  saveThreadTurns: (threadId, turns, title) =>
+    ipcRenderer.invoke('threads:save-turns', threadId, turns, title),
+  getTerminalState: (threadId, cwd) => ipcRenderer.invoke('terminal:get-state', threadId, cwd),
+  runTerminalCommand: (threadId, cwd, command) =>
+    ipcRenderer.invoke('terminal:run', threadId, cwd, command),
+  stopTerminalCommand: (threadId) => ipcRenderer.invoke('terminal:stop', threadId),
+  clearTerminalOutput: (threadId, cwd) => ipcRenderer.invoke('terminal:clear', threadId, cwd),
+  onThreadsStateChanged: (cb) => {
+    const handler = (_ev: Electron.IpcRendererEvent, snapshot: ThreadStateSnapshot) => cb(snapshot);
+    ipcRenderer.on('threads:state-changed', handler);
+    return () => ipcRenderer.off('threads:state-changed', handler);
+  },
+  onTerminalEvent: (cb) => {
+    const handler = (_ev: Electron.IpcRendererEvent, ev: TerminalEvent) => cb(ev);
+    ipcRenderer.on('terminal:event', handler);
+    return () => ipcRenderer.off('terminal:event', handler);
+  },
   captureCheckpoint: (workspaceDir) => ipcRenderer.invoke('checkpoint:capture', workspaceDir),
   restoreCheckpoint: (treeSha, workspaceDir) =>
     ipcRenderer.invoke('checkpoint:restore', treeSha, workspaceDir),

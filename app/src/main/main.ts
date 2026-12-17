@@ -32,9 +32,13 @@ import type {
   SavedSession,
   SpeechEngineKind,
   StreamEvent,
+  TerminalEvent,
+  ThreadLifecycle,
+  ThreadRecord,
+  ThreadStateSnapshot,
   WidthPreset,
 } from '../shared/types';
-import { AcpAgentController, resolveComputerUseMcpPath, testHarnessConnection } from './acp-client';
+import { resolveComputerUseMcpPath, testHarnessConnection } from './acp-client';
 import { captureScreenDataUrl, captureScreenNativeImage, encodeNativeImage, type CaptureKind } from './capture';
 import { startComputerUseBridge, type ComputerUseBridgeHandle } from './computer-use-bridge';
 import { resolveLinuxLaunchExecutable, syncLinuxAppImageDesktopEntry } from './desktop-integration';
@@ -48,6 +52,15 @@ import {
 } from './checkpoint';
 import { detectDesktopCapabilities, executeDesktopAction } from './desktop-actions';
 import { indexWorkspaceFiles, matchMentionItems } from './mentions';
+import { TerminalManager } from './terminal-manager';
+import { ThreadManager } from './thread-manager';
+import {
+  commitWorkspaceChanges,
+  createGithubPullRequest,
+  getRepoRootAndBranch,
+  listGitWorktrees,
+  pushWorkspaceBranch,
+} from './worktree-manager';
 import {
   deleteSessionRecord,
   inspectHarnesses,
@@ -88,7 +101,8 @@ let tray: Tray | null = null;
 let settings: AppSettings = loadSettings();
 let workspaceFileCache: string[] = [];
 let cacheWorkspaceDir = '';
-let acpController: AcpAgentController;
+let threadManager: ThreadManager;
+let terminalManager: TerminalManager;
 let computerUseBridge: ComputerUseBridgeHandle | null = null;
 let ipcSocketServer: net.Server | null = null;
 let markupAutoClearTimer: NodeJS.Timeout | null = null;
@@ -104,6 +118,18 @@ const AUDIT_DIR = AUDIT_ARG ? AUDIT_ARG.slice('--audit-dir='.length) : null;
 function sendStreamEvent(ev: StreamEvent): void {
   if (mainWindow && !mainWindow.isDestroyed()) {
     mainWindow.webContents.send('acp:stream-event', ev);
+  }
+}
+
+function sendThreadsStateChanged(snapshot: ThreadStateSnapshot): void {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send('threads:state-changed', snapshot);
+  }
+}
+
+function sendTerminalEvent(ev: TerminalEvent): void {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send('terminal:event', ev);
   }
 }
 
@@ -231,18 +257,18 @@ function clearIdleSleepTimer(): void {
 function scheduleIdleSleep(): void {
   clearIdleSleepTimer();
   const mins = settings.idleSleepMinutes ?? 0;
-  if (mins <= 0 || AUDIT_DIR || !acpController) return;
+  if (mins <= 0 || AUDIT_DIR || !threadManager) return;
   idleSleepTimer = setTimeout(() => {
-    acpController.sleepIfIdle();
+    threadManager.sleepAllIdleControllers();
   }, mins * 60_000);
 }
 
 function wakeAcpIfSleeping(): void {
   clearIdleSleepTimer();
-  if (!acpController) return;
-  const cat = acpController.getCatalog();
+  if (!threadManager) return;
+  const cat = threadManager.getActiveCatalog(settings);
   if (cat.status === 'idle' && !cat.sessionId) {
-    void acpController.warmup(settings);
+    void threadManager.warmupActive(settings);
   }
 }
 
@@ -437,7 +463,7 @@ function showAndFocusOverlay(): void {
   if (created) {
     createMainWindow();
     void refreshWorkspaceMentions();
-    void acpController.warmup(settings);
+    void threadManager.warmupActive(settings);
   }
   if (!mainWindow) return;
   mainWindow.show();
@@ -680,8 +706,9 @@ async function openInteractiveScreenOverlay(
 }
 
 async function refreshWorkspaceMentions(): Promise<void> {
-  cacheWorkspaceDir = settings.workspaceDir;
-  workspaceFileCache = await indexWorkspaceFiles(settings.workspaceDir);
+  const activeDir = threadManager?.getActiveWorkingDir(settings.workspaceDir) || settings.workspaceDir;
+  cacheWorkspaceDir = activeDir;
+  workspaceFileCache = await indexWorkspaceFiles(activeDir);
 }
 
 function registerIpcHandlers(): void {
@@ -710,12 +737,7 @@ function registerIpcHandlers(): void {
       harnessModes: { ...settings.harnessModes, ...(patch.harnessModes ?? {}) },
     };
     saveSettings(settings);
-    acpController.setPermissionPolicy(settings.permissionPolicy);
-    acpController.setDesktopSettings(
-      settings.desktopControlMode,
-      settings.autoApproveDesktopActions,
-      settings.mcpComputerUseEnabled,
-    );
+    threadManager.updateAllControllersPolicy(settings);
 
     if (patch.launchAtLogin !== undefined && patch.launchAtLogin !== prevLaunch) {
       applyLaunchAtLoginSetting(settings.launchAtLogin);
@@ -745,16 +767,17 @@ function registerIpcHandlers(): void {
       }
     }
     if (normalizeWorkspacePath(settings.workspaceDir) !== prevWorkspace) {
+      threadManager.addProject(settings.workspaceDir);
       void refreshWorkspaceMentions();
-      await acpController.setWorkspaceDir(settings.workspaceDir, settings);
+      void threadManager.warmupActive(settings);
       mainWindow?.webContents.send('app:workspace-changed', settings.workspaceDir);
     } else if (settings.harness !== prevHarness) {
-      await acpController.warmup(settings);
+      await threadManager.switchActiveHarness(settings.harness, settings);
     } else if (
       (prevDesktopMode === 'off') !== (settings.desktopControlMode === 'off') ||
       settings.mcpComputerUseEnabled !== prevMcpEnabled
     ) {
-      await acpController.setMcpComputerUseEnabled(settings.mcpComputerUseEnabled);
+      await threadManager.setMcpComputerUseEnabledAll(settings.mcpComputerUseEnabled);
     }
     return settings;
   });
@@ -767,7 +790,7 @@ function registerIpcHandlers(): void {
     testHarnessConnection(settings, harness),
   );
   ipcMain.handle('acp:clear-session-allowed', () => {
-    acpController.clearSessionAllowedTools();
+    threadManager.getActiveController(settings).clearSessionAllowedTools();
   });
 
   ipcMain.handle('app:pick-workspace', async () => {
@@ -781,18 +804,19 @@ function registerIpcHandlers(): void {
     const chosen = normalizeWorkspacePath(res.filePaths[0]);
     settings = { ...settings, workspaceDir: chosen };
     saveSettings(settings);
+    threadManager.addProject(chosen);
     void refreshWorkspaceMentions();
-    await acpController.setWorkspaceDir(chosen, settings);
+    void threadManager.warmupActive(settings);
     mainWindow.webContents.send('app:workspace-changed', chosen);
     return chosen;
   });
 
-  ipcMain.handle('acp:get-catalog', () => acpController.getCatalog());
+  ipcMain.handle('acp:get-catalog', () => threadManager.getActiveCatalog(settings));
 
   ipcMain.handle('acp:switch-harness', async (_ev, harness: HarnessKind) => {
     settings = { ...settings, harness };
     saveSettings(settings);
-    return acpController.warmup(settings);
+    return threadManager.switchActiveHarness(harness, settings);
   });
 
   ipcMain.handle('acp:set-model', async (_ev, modelId: string) => {
@@ -801,7 +825,11 @@ function registerIpcHandlers(): void {
       harnessModels: { ...settings.harnessModels, [settings.harness]: modelId },
     };
     saveSettings(settings);
-    return acpController.setModel(modelId, settings);
+    const active = threadManager.getActiveThread();
+    if (active) {
+      void threadManager.updateThread(active.id, { model: modelId });
+    }
+    return threadManager.getActiveController(settings).setModel(modelId, settings);
   });
 
   ipcMain.handle('acp:set-effort', async (_ev, value: string) => {
@@ -810,7 +838,7 @@ function registerIpcHandlers(): void {
       harnessEfforts: { ...settings.harnessEfforts, [settings.harness]: value },
     };
     saveSettings(settings);
-    return acpController.setThinkingEffort(value);
+    return threadManager.getActiveController(settings).setThinkingEffort(value);
   });
 
   ipcMain.handle('acp:set-mode', async (_ev, modeId: string) => {
@@ -819,39 +847,178 @@ function registerIpcHandlers(): void {
       harnessModes: { ...settings.harnessModes, [settings.harness]: modeId },
     };
     saveSettings(settings);
-    return acpController.setMode(modeId);
+    return threadManager.getActiveController(settings).setMode(modeId);
   });
 
   ipcMain.handle('acp:reset-session', async () => {
-    const cat = acpController.getCatalog();
-    if (cat.status === 'ready') {
-      return acpController.detachActiveSession();
-    }
-    return acpController.warmup(settings);
+    return threadManager.detachToDraft(settings);
   });
 
   ipcMain.handle('acp:send-prompt', async (_ev, prompt: string, attachments: ChatAttachment[]) => {
-    await acpController.sendPrompt(prompt, attachments, settings);
+    await threadManager.sendPromptToThread(
+      {
+        threadId: threadManager.getActiveThread()?.id ?? null,
+        projectId: threadManager.getActiveProject()?.id ?? null,
+        prompt,
+        attachments,
+      },
+      settings,
+    );
   });
 
-  ipcMain.handle('acp:cancel-turn', () => acpController.cancelTurn());
+  ipcMain.handle('acp:cancel-turn', (_ev, threadId?: string) =>
+    threadManager.cancelThreadTurn(threadId),
+  );
 
-  ipcMain.handle('acp:respond-permission', (_ev, requestId: string, optionId: string | null) => {
-    acpController.respondPermission(requestId, optionId);
-  });
+  ipcMain.handle(
+    'acp:respond-permission',
+    (_ev, requestId: string, optionId: string | null, threadId?: string) => {
+      threadManager.respondPermission(requestId, optionId, threadId);
+    },
+  );
 
   ipcMain.handle(
     'acp:respond-elicitation',
-    (_ev, requestId: string, action: 'accept' | 'decline' | 'cancel', content?: Record<string, unknown>) => {
-      acpController.respondElicitation(requestId, action, content);
+    (
+      _ev,
+      requestId: string,
+      action: 'accept' | 'decline' | 'cancel',
+      content?: Record<string, unknown>,
+      threadId?: string,
+    ) => {
+      threadManager.respondElicitation(requestId, action, content, threadId);
     },
   );
 
   ipcMain.handle('mentions:query', async (_ev, query: string) => {
-    if (cacheWorkspaceDir !== settings.workspaceDir || workspaceFileCache.length === 0) {
+    const activeDir = threadManager.getActiveWorkingDir(settings.workspaceDir);
+    if (cacheWorkspaceDir !== activeDir || workspaceFileCache.length === 0) {
       await refreshWorkspaceMentions();
     }
     return matchMentionItems(query, workspaceFileCache);
+  });
+
+  ipcMain.handle('threads:get-state', () => threadManager.getState());
+
+  ipcMain.handle('threads:add-project', async (_ev, dir?: string) => {
+    let targetDir = dir ? normalizeWorkspacePath(dir) : '';
+    if (!targetDir) {
+      if (!mainWindow) return threadManager.getState();
+      const res = await dialog.showOpenDialog(mainWindow, {
+        title: 'Add Project Workspace',
+        defaultPath: settings.workspaceDir,
+        properties: ['openDirectory'],
+      });
+      if (res.canceled || res.filePaths.length === 0) return threadManager.getState();
+      targetDir = normalizeWorkspacePath(res.filePaths[0]);
+    }
+    settings = { ...settings, workspaceDir: targetDir };
+    saveSettings(settings);
+    threadManager.addProject(targetDir);
+    void refreshWorkspaceMentions();
+    void threadManager.warmupActive(settings);
+    return threadManager.getState();
+  });
+
+  ipcMain.handle('threads:select-project', (_ev, projectId: string) => {
+    const snap = threadManager.selectProject(projectId);
+    const proj = threadManager.getActiveProject();
+    if (proj) {
+      settings = { ...settings, workspaceDir: proj.path };
+      saveSettings(settings);
+      void refreshWorkspaceMentions();
+      void threadManager.warmupActive(settings);
+    }
+    return snap;
+  });
+
+  ipcMain.handle('threads:remove-project', (_ev, projectId: string) => {
+    const snap = threadManager.removeProject(projectId);
+    const proj = threadManager.getActiveProject();
+    if (proj) {
+      settings = { ...settings, workspaceDir: proj.path };
+      saveSettings(settings);
+    }
+    return snap;
+  });
+
+  ipcMain.handle('threads:toggle-project-collapsed', (_ev, projectId: string) => {
+    return threadManager.toggleProjectCollapsed(projectId);
+  });
+
+  ipcMain.handle(
+    'threads:create',
+    async (
+      _ev,
+      opts?: { projectId?: string; harness?: HarnessKind; useWorktree?: boolean; title?: string },
+    ): Promise<ThreadRecord> => {
+      const thr = await threadManager.createThread(opts || {}, settings);
+      void refreshWorkspaceMentions();
+      return thr;
+    },
+  );
+
+  ipcMain.handle('threads:select', async (_ev, threadId: string) => {
+    const res = await threadManager.selectThread(threadId, settings);
+    if (res) {
+      settings = { ...settings, workspaceDir: res.thread.projectPath };
+      saveSettings(settings);
+      void refreshWorkspaceMentions();
+    }
+    return res;
+  });
+
+  ipcMain.handle(
+    'threads:update',
+    (
+      _ev,
+      threadId: string,
+      patch: {
+        title?: string;
+        pinned?: boolean;
+        lifecycle?: ThreadLifecycle;
+        harness?: HarnessKind;
+        model?: string;
+      },
+    ) => threadManager.updateThread(threadId, patch),
+  );
+
+  ipcMain.handle('threads:delete', (_ev, threadId: string, removeWorktree = true) =>
+    threadManager.deleteThread(threadId, removeWorktree),
+  );
+
+  ipcMain.handle('threads:sync-project', (_ev, projectId?: string | null) =>
+    threadManager.syncProjectRemoteSessions(projectId ?? null, settings),
+  );
+
+  ipcMain.handle('threads:enable-worktree', async (_ev, threadId: string, label?: string) => {
+    const res = await threadManager.enableThreadWorktree(threadId, label);
+    if (res.ok) void refreshWorkspaceMentions();
+    return res;
+  });
+
+  ipcMain.handle(
+    'threads:send-prompt',
+    (
+      _ev,
+      opts: {
+        threadId?: string | null;
+        projectId?: string | null;
+        prompt: string;
+        displayPrompt?: string;
+        attachments: ChatAttachment[];
+        useWorktree?: boolean;
+        harness?: HarnessKind;
+        model?: string;
+        checkpointBefore?: string | null;
+        background?: boolean;
+      },
+    ) => threadManager.sendPromptToThread(opts, settings),
+  );
+
+  ipcMain.handle('threads:save-turns', (_ev, threadId: string, turns: any[], title?: string) => {
+    threadManager.saveLocalThreadTurns(threadId, turns, title);
+    return threadManager.getState();
   });
 
   ipcMain.handle('context:clipboard', (_ev, preferSelection?: boolean): ChatAttachment | null => {
@@ -882,9 +1049,10 @@ function registerIpcHandlers(): void {
     'context:read-file-preview',
     async (_ev, targetPath: string): Promise<FilePreviewResult> => {
       try {
+        const activeDir = threadManager?.getActiveWorkingDir(settings.workspaceDir) || settings.workspaceDir;
         const resolved = path.isAbsolute(targetPath)
           ? path.resolve(targetPath)
-          : path.resolve(settings.workspaceDir, targetPath);
+          : path.resolve(activeDir, targetPath);
         const stat = await fs.promises.stat(resolved);
         const maxBytes = 400 * 1024; // 400 KB cap for instant preview
         const fd = await fs.promises.open(resolved, 'r');
@@ -1006,7 +1174,7 @@ function registerIpcHandlers(): void {
       .filter((s) => !deletedIds.has(s.id) && (s.turnCount ?? s.turns?.length ?? 0) > 0)
       .map((s) => (titleOverrides[s.id] ? { ...s, title: titleOverrides[s.id] } : s));
     try {
-      const remoteRes = await acpController.listRemoteSessions();
+      const remoteRes = await threadManager.getActiveController(settings).listRemoteSessions();
       if (remoteRes.supported) {
         const remoteIds = new Set(remoteRes.sessions.map((r) => r.id));
         pruneMissingRemoteSessions(settings.harness, currentWs, remoteIds);
@@ -1038,7 +1206,7 @@ function registerIpcHandlers(): void {
     return loadSessionTurns(sessionId);
   });
   ipcMain.handle('sessions:load-remote', async (_ev, sessionId: string) => {
-    const res = await acpController.loadRemoteSession(sessionId);
+    const res = await threadManager.getActiveController(settings).loadRemoteSession(sessionId);
     if (res.ok && res.turns && res.turns.length > 0) {
       const titleOverrides = loadSessionTitleOverrides();
       const currentWs = normalizeWorkspacePath(settings.workspaceDir);
@@ -1071,23 +1239,26 @@ function registerIpcHandlers(): void {
     return saveSessionRecord(session);
   });
   ipcMain.handle('sessions:delete', async (_ev, id: string) => {
-    const wasActive = acpController.getCatalog().sessionId === id;
+    const ctrl = threadManager.getActiveController(settings);
+    const wasActive = ctrl.getCatalog().sessionId === id;
     try {
-      await acpController.deleteRemoteSession(id);
+      await ctrl.deleteRemoteSession(id);
     } catch {
       // ignore
     }
     if (wasActive) {
-      await acpController.detachActiveSession();
+      await ctrl.detachActiveSession();
     }
+    await threadManager.deleteThread(id, false).catch(() => {});
     return deleteSessionRecord(id);
   });
   ipcMain.handle('sessions:rename', async (_ev, id: string, title: string) => {
     try {
-      await acpController.renameRemoteSession(id, title);
+      await threadManager.getActiveController(settings).renameRemoteSession(id, title);
     } catch {
       // ignore
     }
+    await threadManager.updateThread(id, { title }).catch(() => {});
     return renameSessionRecord(id, title);
   });
   ipcMain.handle('speech:transcribe', (_ev, audioData: any) =>
@@ -1185,22 +1356,64 @@ function registerIpcHandlers(): void {
   });
 
   ipcMain.handle('git:glance', (_ev, workspaceDir?: string) =>
-    getGitGlance(workspaceDir || settings.workspaceDir),
+    getGitGlance(workspaceDir || threadManager.getActiveWorkingDir(settings.workspaceDir)),
   );
   ipcMain.handle('git:diff-report', (_ev, workspaceDir?: string, targetFile?: string) =>
-    getGitDiffReport(workspaceDir || settings.workspaceDir, targetFile),
+    getGitDiffReport(workspaceDir || threadManager.getActiveWorkingDir(settings.workspaceDir), targetFile),
   );
   ipcMain.handle('git:restore-file', (_ev, filePath: string, workspaceDir?: string) =>
-    restoreGitFile(workspaceDir || settings.workspaceDir, filePath),
+    restoreGitFile(workspaceDir || threadManager.getActiveWorkingDir(settings.workspaceDir), filePath),
+  );
+  ipcMain.handle('git:commit', (_ev, cwd: string | undefined, message: string) =>
+    commitWorkspaceChanges(cwd || threadManager.getActiveWorkingDir(settings.workspaceDir), message),
+  );
+  ipcMain.handle('git:push', (_ev, cwd?: string) =>
+    pushWorkspaceBranch(cwd || threadManager.getActiveWorkingDir(settings.workspaceDir)),
+  );
+  ipcMain.handle('git:create-pr', (_ev, cwd: string | undefined, title: string, body?: string) =>
+    createGithubPullRequest(
+      cwd || threadManager.getActiveWorkingDir(settings.workspaceDir),
+      title,
+      body || '',
+    ),
+  );
+  ipcMain.handle('git:list-worktrees', (_ev, dir?: string) =>
+    listGitWorktrees(dir || threadManager.getActiveWorkingDir(settings.workspaceDir)),
+  );
+  ipcMain.handle('git:is-repo', (_ev, dir?: string) =>
+    getRepoRootAndBranch(dir || threadManager.getActiveWorkingDir(settings.workspaceDir)),
   );
   ipcMain.handle('checkpoint:capture', (_ev, workspaceDir?: string) =>
-    captureWorkspaceCheckpoint(workspaceDir || settings.workspaceDir),
+    captureWorkspaceCheckpoint(workspaceDir || threadManager.getActiveWorkingDir(settings.workspaceDir)),
   );
   ipcMain.handle(
     'checkpoint:restore',
     (_ev, treeSha: string | null, workspaceDir?: string) =>
-      restoreWorkspaceCheckpoint(workspaceDir || settings.workspaceDir, treeSha),
+      restoreWorkspaceCheckpoint(
+        workspaceDir || threadManager.getActiveWorkingDir(settings.workspaceDir),
+        treeSha,
+      ),
   );
+
+  ipcMain.handle('terminal:get-state', (_ev, threadId?: string, cwd?: string) => {
+    const tid = threadId || threadManager.getActiveThread()?.id || 'draft';
+    const targetCwd = cwd || threadManager.getActiveWorkingDir(settings.workspaceDir);
+    return terminalManager.getState(tid, targetCwd);
+  });
+  ipcMain.handle('terminal:run', (_ev, threadId: string | undefined, cwd: string | undefined, command: string) => {
+    const tid = threadId || threadManager.getActiveThread()?.id || 'draft';
+    const targetCwd = cwd || threadManager.getActiveWorkingDir(settings.workspaceDir);
+    return terminalManager.runCommand(tid, targetCwd, command, sendTerminalEvent);
+  });
+  ipcMain.handle('terminal:stop', (_ev, threadId?: string) => {
+    const tid = threadId || threadManager.getActiveThread()?.id || 'draft';
+    return terminalManager.stopCommand(tid);
+  });
+  ipcMain.handle('terminal:clear', (_ev, threadId?: string, cwd?: string) => {
+    const tid = threadId || threadManager.getActiveThread()?.id || 'draft';
+    const targetCwd = cwd || threadManager.getActiveWorkingDir(settings.workspaceDir);
+    return terminalManager.clearOutput(tid, targetCwd);
+  });
 
   ipcMain.handle('window:hide', () => {
     mainWindow?.hide();
@@ -1557,14 +1770,16 @@ if (!gotLock) {
       await ensureComputerUseBridge();
     }
 
-    acpController = new AcpAgentController(
-      settings,
-      sendStreamEvent,
-      (annotations) => {
+    terminalManager = new TerminalManager();
+    threadManager = new ThreadManager(settings, {
+      onStreamEvent: sendStreamEvent,
+      onStateChanged: sendThreadsStateChanged,
+      onMarkupAnnotations: (annotations) => {
         openAgentMarkupOverlay(annotations);
       },
-      () => (computerUseBridge ? { url: computerUseBridge.url, token: computerUseBridge.token } : null),
-    );
+      getComputerUseBridge: () =>
+        computerUseBridge ? { url: computerUseBridge.url, token: computerUseBridge.token } : null,
+    });
 
     if (!AUDIT_DIR && process.platform === 'linux' && process.env.APPIMAGE) {
       syncLinuxAppImageDesktopEntry({
@@ -1591,7 +1806,7 @@ if (!gotLock) {
     if (!START_HIDDEN || AUDIT_DIR) {
       createMainWindow();
       void refreshWorkspaceMentions();
-      void acpController.warmup(settings);
+      void threadManager.warmupActive(settings);
     }
     if (!AUDIT_DIR) {
       registerShortcuts();
@@ -1599,13 +1814,35 @@ if (!gotLock) {
 
       tray = new Tray(createTrayIcon());
       tray.setToolTip('Chat Overlay (ACP)');
+      const switchTrayHarness = async (harness: HarnessKind) => {
+        settings = { ...settings, harness };
+        saveSettings(settings);
+        await threadManager.switchActiveHarness(harness, settings);
+      };
       const updateTrayMenu = () => {
         if (!tray) return;
+        const harnessSubmenu = (
+          [
+            ['opencode_acp', 'OpenCode (ACP)'],
+            ['agy_acp', 'Antigravity (ACP)'],
+            ['codex_acp', 'Codex (ACP)'],
+            ['claude_acp', 'Claude Code (ACP)'],
+            ['pi_acp', 'Pi (ACP)'],
+          ] as Array<[HarnessKind, string]>
+        ).map(([id, label]) => ({
+          label,
+          type: 'radio' as const,
+          checked: settings.harness === id,
+          click: async () => {
+            await switchTrayHarness(id);
+            updateTrayMenu();
+          },
+        }));
         tray.setContextMenu(
           Menu.buildFromTemplate([
             { label: 'Toggle Overlay', accelerator: 'Ctrl+Alt+L', click: () => toggleOverlay() },
             {
-              label: 'New Conversation',
+              label: 'New Thread',
               accelerator: 'Ctrl+N',
               click: () => {
                 showAndFocusOverlay();
@@ -1629,63 +1866,7 @@ if (!gotLock) {
             { type: 'separator' },
             {
               label: 'Harness',
-              submenu: [
-                {
-                  label: 'OpenCode (ACP)',
-                  type: 'radio',
-                  checked: settings.harness === 'opencode_acp',
-                  click: async () => {
-                    settings = { ...settings, harness: 'opencode_acp' };
-                    saveSettings(settings);
-                    await acpController.warmup(settings);
-                    updateTrayMenu();
-                  },
-                },
-                {
-                  label: 'Antigravity (ACP)',
-                  type: 'radio',
-                  checked: settings.harness === 'agy_acp',
-                  click: async () => {
-                    settings = { ...settings, harness: 'agy_acp' };
-                    saveSettings(settings);
-                    await acpController.warmup(settings);
-                    updateTrayMenu();
-                  },
-                },
-                {
-                  label: 'Codex (ACP)',
-                  type: 'radio',
-                  checked: settings.harness === 'codex_acp',
-                  click: async () => {
-                    settings = { ...settings, harness: 'codex_acp' };
-                    saveSettings(settings);
-                    await acpController.warmup(settings);
-                    updateTrayMenu();
-                  },
-                },
-                {
-                  label: 'Claude Code (ACP)',
-                  type: 'radio',
-                  checked: settings.harness === 'claude_acp',
-                  click: async () => {
-                    settings = { ...settings, harness: 'claude_acp' };
-                    saveSettings(settings);
-                    await acpController.warmup(settings);
-                    updateTrayMenu();
-                  },
-                },
-                {
-                  label: 'Pi (ACP)',
-                  type: 'radio',
-                  checked: settings.harness === 'pi_acp',
-                  click: async () => {
-                    settings = { ...settings, harness: 'pi_acp' };
-                    saveSettings(settings);
-                    await acpController.warmup(settings);
-                    updateTrayMenu();
-                  },
-                },
-              ],
+              submenu: harnessSubmenu,
             },
             {
               label: 'Screen Tools',
@@ -1768,7 +1949,8 @@ if (!gotLock) {
     clearIdleSleepTimer();
     shutdownManagedWhisperServer();
     void computerUseBridge?.close();
-    acpController?.dispose();
+    terminalManager?.disposeAll();
+    threadManager?.disposeAll();
     globalShortcut.unregisterAll();
     ipcSocketServer?.close();
   });
