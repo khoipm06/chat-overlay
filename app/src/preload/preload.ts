@@ -3,6 +3,7 @@ import type {
   AppSettings,
   AppUpdateStatus,
   ChatAttachment,
+  CloudSpeechProvider,
   CustomSpeechModelInput,
   DesktopAction,
   DesktopCapabilities,
@@ -13,10 +14,12 @@ import type {
   HarnessKind,
   HeightPreset,
   MarkupAnnotation,
+  McpToolHealthItem,
   MentionItem,
   SavedSession,
   ScreenshotQuality,
   SessionCatalog,
+  SpeechEngineKind,
   SpeechInstallProgress,
   SpeechModelEntry,
   SpeechStatus,
@@ -53,6 +56,7 @@ export interface AgentOverlayApi {
   loadRemoteSession: (sessionId: string) => Promise<{ ok: boolean; turns?: StoredTurn[]; error?: string }>;
   getMentions: (query: string) => Promise<MentionItem[]>;
   readClipboardContext: (preferSelection?: boolean) => Promise<ChatAttachment | null>;
+  readClipboardImageSync: () => ChatAttachment | null;
   readFilePreview: (filePath: string) => Promise<FilePreviewResult>;
   pickFileToAttach: () => Promise<ChatAttachment | null>;
   copyImageToClipboard: (dataUrl: string) => Promise<boolean>;
@@ -62,9 +66,11 @@ export interface AgentOverlayApi {
   openMarkupCapture: () => Promise<ChatAttachment | null>;
   clearAgentMarkup: () => Promise<void>;
   listSessions: () => Promise<SavedSession[]>;
+  loadSessionTurns: (id: string) => Promise<StoredTurn[]>;
   saveSession: (session: SavedSession) => Promise<SavedSession[]>;
   deleteSession: (id: string) => Promise<SavedSession[]>;
   renameSession: (id: string, title: string) => Promise<SavedSession[]>;
+  testMcpTools: () => Promise<McpToolHealthItem[]>;
   getGitGlance: (workspaceDir?: string) => Promise<GitGlance>;
   getGitDiffReport: (workspaceDir?: string, targetFile?: string) => Promise<GitDiffReport>;
   restoreGitFile: (
@@ -119,12 +125,13 @@ export interface AgentOverlayApi {
   ) => Promise<{ ok: boolean; model?: SpeechModelEntry; error?: string }>;
   deleteSpeechModel: (modelId: string, removeEntry?: boolean) => Promise<boolean>;
   pickSpeechModelFile: () => Promise<string | null>;
-  uninstallSpeechRuntime: () => Promise<boolean>;
+  pickSpeechModelDirectory: () => Promise<string | null>;
+  uninstallSpeechRuntime: (engine?: SpeechEngineKind) => Promise<boolean>;
   saveCloudSpeechKey: (
-    provider: 'gemini' | 'openai',
+    provider: CloudSpeechProvider,
     apiKey: string,
   ) => Promise<{ ok: boolean; error?: string }>;
-  clearCloudSpeechKey: (provider: 'gemini' | 'openai') => Promise<boolean>;
+  clearCloudSpeechKey: (provider: CloudSpeechProvider) => Promise<boolean>;
   onSpeechInstallProgress: (cb: (progress: SpeechInstallProgress) => void) => () => void;
   openExternal: (url: string) => Promise<void>;
   getAppVersion: () => Promise<string>;
@@ -142,6 +149,7 @@ export interface AgentOverlayApi {
   onDesktopPanic: (cb: () => void) => () => void;
   onSpeechProgress: (cb: (data: { token: string; text: string }) => void) => () => void;
   onWorkspaceChanged: (cb: (workspaceDir: string) => void) => () => void;
+  onVisibilityChanged: (cb: (visible: boolean) => void) => () => void;
 }
 
 const api: AgentOverlayApi = {
@@ -169,6 +177,7 @@ const api: AgentOverlayApi = {
   getMentions: (query) => ipcRenderer.invoke('mentions:query', query),
   readClipboardContext: (preferSelection) =>
     ipcRenderer.invoke('context:clipboard', preferSelection),
+  readClipboardImageSync: () => ipcRenderer.sendSync('context:clipboard-image-sync'),
   readFilePreview: (filePath) => ipcRenderer.invoke('context:read-file-preview', filePath),
   pickFileToAttach: () => ipcRenderer.invoke('context:pick-file'),
   copyImageToClipboard: (dataUrl) => ipcRenderer.invoke('clipboard:write-image', dataUrl),
@@ -184,9 +193,11 @@ const api: AgentOverlayApi = {
   openMarkupCapture: () => ipcRenderer.invoke('capture:markup'),
   clearAgentMarkup: () => ipcRenderer.invoke('markup:clear-agent'),
   listSessions: () => ipcRenderer.invoke('sessions:list'),
+  loadSessionTurns: (id) => ipcRenderer.invoke('sessions:load-turns', id),
   saveSession: (session) => ipcRenderer.invoke('sessions:save', session),
   deleteSession: (id) => ipcRenderer.invoke('sessions:delete', id),
   renameSession: (id, title) => ipcRenderer.invoke('sessions:rename', id, title),
+  testMcpTools: () => ipcRenderer.invoke('mcp:test-tools'),
   getGitGlance: (workspaceDir) => ipcRenderer.invoke('git:glance', workspaceDir),
   getGitDiffReport: (workspaceDir, targetFile) =>
     ipcRenderer.invoke('git:diff-report', workspaceDir, targetFile),
@@ -217,7 +228,8 @@ const api: AgentOverlayApi = {
   deleteSpeechModel: (modelId, removeEntry) =>
     ipcRenderer.invoke('speech:delete-model', modelId, removeEntry),
   pickSpeechModelFile: () => ipcRenderer.invoke('speech:pick-model-file'),
-  uninstallSpeechRuntime: () => ipcRenderer.invoke('speech:uninstall-runtime'),
+  pickSpeechModelDirectory: () => ipcRenderer.invoke('speech:pick-model-directory'),
+  uninstallSpeechRuntime: (engine) => ipcRenderer.invoke('speech:uninstall-runtime', engine),
   saveCloudSpeechKey: (provider, apiKey) =>
     ipcRenderer.invoke('speech:save-cloud-key', provider, apiKey),
   clearCloudSpeechKey: (provider) => ipcRenderer.invoke('speech:clear-cloud-key', provider),
@@ -273,6 +285,11 @@ const api: AgentOverlayApi = {
     const handler = (_ev: Electron.IpcRendererEvent, dir: string) => cb(dir);
     ipcRenderer.on('app:workspace-changed', handler);
     return () => ipcRenderer.off('app:workspace-changed', handler);
+  },
+  onVisibilityChanged: (cb) => {
+    const handler = (_ev: Electron.IpcRendererEvent, visible: boolean) => cb(visible);
+    ipcRenderer.on('window:visibility-changed', handler);
+    return () => ipcRenderer.off('window:visibility-changed', handler);
   },
 };
 

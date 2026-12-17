@@ -2877,3 +2877,160 @@ body {
   word-break: break-word;
   white-space: pre-wrap;
 }
+
+/* Near-zero GPU/CPU animation cost when overlay is hidden */
+body.overlay-hidden *,
+body.overlay-hidden *::before,
+body.overlay-hidden *::after {
+  animation: none !important;
+  animation-play-state: paused !important;
+  transition: none !important;
+}
+
+/* Verbose Output visibility controls */
+.messages-view.verbose-hide-thinking .thinking-disclosure {
+  display: none;
+}
+
+.messages-view.verbose-answer-only .thinking-disclosure,
+.messages-view.verbose-answer-only .tool-card {
+  display: none;
+}
+
+/* Live streaming indicator: trailing unfinalized block softened, finalized solid */
+.assistant-markdown.streaming-live > :last-child {
+  opacity: 0.68;
+  transition: opacity 0.16s ease;
+}
+
+/* Live voice dictation strip: committed solid vs interim dimmed */
+.live-voice-preview {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 5px;
+  padding: 5px 8px;
+  margin-bottom: 4px;
+  border-radius: 6px;
+  background: rgba(0, 120, 212, 0.08);
+  border: 1px solid rgba(0, 120, 212, 0.25);
+  font-size: 12px;
+  line-height: 1.45;
+  max-height: 76px;
+  overflow-y: auto;
+}
+
+.live-voice-preview.hidden {
+  display: none;
+}
+
+.live-voice-preview .voice-dot {
+  color: #f87171;
+  font-size: 12px;
+  animation: pulseGlow 1.1s ease-in-out infinite;
+}
+
+.live-voice-preview .voice-committed {
+  color: var(--text-strong);
+  font-weight: 500;
+}
+
+.live-voice-preview .voice-interim {
+  color: var(--text-muted);
+  opacity: 0.58;
+  font-style: italic;
+}
+
+/* Settings grouped cards & MCP health badges */
+.settings-section-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.025);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  margin-bottom: 8px;
+}
+
+.settings-section-title {
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--text-muted);
+}
+
+.mcp-health-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-top: 4px;
+}
+
+.mcp-health-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11.5px;
+  padding: 4px 7px;
+  border-radius: 5px;
+  background: rgba(0, 0, 0, 0.2);
+}
+
+.mcp-health-row .ok {
+  color: #4ec9b0;
+}
+
+.mcp-health-row .err {
+  color: #f87171;
+}
+
+.shortcut-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.shortcut-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  padding: 4px 0;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.04);
+}
+
+.shortcut-row code {
+  font-size: 11px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: rgba(255, 255, 255, 0.08);
+  color: var(--text-strong);
+}
+
+.engine-filter-bar {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+  align-items: center;
+}
+
+.engine-pill-btn {
+  padding: 3px 9px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.engine-pill-btn.active {
+  background: rgba(0, 120, 212, 0.22);
+  border-color: rgba(0, 120, 212, 0.55);
+  color: #7cc4fa;
+  font-weight: 500;
+}

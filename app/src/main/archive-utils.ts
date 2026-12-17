@@ -27,9 +27,17 @@ export async function extractArchive(
   platform: NodeJS.Platform = process.platform,
 ): Promise<void> {
   fs.mkdirSync(destDir, { recursive: true });
+  const tarCmd = platform === 'win32' ? 'tar.exe' : 'tar';
   if (archivePath.endsWith('.tar.gz') || archivePath.endsWith('.tgz')) {
-    await execFileAsync(platform === 'win32' ? 'tar.exe' : 'tar', ['-xzf', archivePath, '-C', destDir], {
-      timeout: 60_000,
+    await execFileAsync(tarCmd, ['-xzf', archivePath, '-C', destDir], {
+      timeout: 120_000,
+    });
+    return;
+  }
+
+  if (archivePath.endsWith('.tar.bz2') || archivePath.endsWith('.tbz2') || archivePath.endsWith('.tbz')) {
+    await execFileAsync(tarCmd, ['-xjf', archivePath, '-C', destDir], {
+      timeout: 120_000,
     });
     return;
   }

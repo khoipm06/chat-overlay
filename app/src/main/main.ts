@@ -13,6 +13,7 @@ import {
   shell,
   Tray,
 } from 'electron';
+import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
@@ -20,17 +21,20 @@ import path from 'node:path';
 import type {
   AppSettings,
   ChatAttachment,
+  CloudSpeechProvider,
   CustomSpeechModelInput,
   DesktopAction,
   FilePreviewResult,
   HarnessKind,
   HeightPreset,
   MarkupAnnotation,
+  McpToolHealthItem,
   SavedSession,
+  SpeechEngineKind,
   StreamEvent,
   WidthPreset,
 } from '../shared/types';
-import { AcpAgentController, testHarnessConnection } from './acp-client';
+import { AcpAgentController, resolveComputerUseMcpPath, testHarnessConnection } from './acp-client';
 import { captureScreenDataUrl, captureScreenNativeImage, encodeNativeImage, type CaptureKind } from './capture';
 import { startComputerUseBridge, type ComputerUseBridgeHandle } from './computer-use-bridge';
 import { resolveLinuxLaunchExecutable, syncLinuxAppImageDesktopEntry } from './desktop-integration';
@@ -49,10 +53,14 @@ import {
   inspectHarnesses,
   installHarnessPackage,
   loadDeletedSessionIds,
-  loadSessionTitleOverrides,
   loadSessions,
+  loadSessionTitleOverrides,
+  loadSessionTurns,
   loadSettings,
+  normalizeWorkspacePath,
+  pruneMissingRemoteSessions,
   renameSessionRecord,
+  resolveExecutable,
   saveSessionRecord,
   saveSettings,
   syncLinuxAutostartDesktopFile,
@@ -351,7 +359,16 @@ function createMainWindow(): void {
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: false,
+      backgroundThrottling: true,
     },
+  });
+
+  mainWindow.webContents.on('did-finish-load', () => {
+    const visible = Boolean(mainWindow && !mainWindow.isDestroyed() && mainWindow.isVisible());
+    mainWindow?.webContents.send('window:visibility-changed', visible);
+    if (!visible) {
+      mainWindow?.webContents.setBackgroundThrottling(true);
+    }
   });
 
   mainWindow.setOpacity(Math.min(1, Math.max(0.5, settings.opacity ?? 1)));
@@ -379,11 +396,14 @@ function createMainWindow(): void {
 
   mainWindow.on('show', () => {
     mainWindow?.webContents.setBackgroundThrottling(false);
+    mainWindow?.webContents.send('window:visibility-changed', true);
     wakeAcpIfSleeping();
   });
 
   mainWindow.on('hide', () => {
     mainWindow?.webContents.setBackgroundThrottling(true);
+    mainWindow?.webContents.send('window:visibility-changed', false);
+    shutdownManagedWhisperServer();
     scheduleIdleSleep();
   });
 
@@ -668,16 +688,21 @@ function registerIpcHandlers(): void {
   ipcMain.handle('app:get-settings', () => settings);
 
   ipcMain.handle('app:update-settings', async (_ev, patch: Partial<AppSettings>) => {
-    const prevWorkspace = settings.workspaceDir;
+    const prevWorkspace = normalizeWorkspacePath(settings.workspaceDir);
     const prevHarness = settings.harness;
     const prevDesktopMode = settings.desktopControlMode;
+    const prevMcpEnabled = settings.mcpComputerUseEnabled;
     const prevEdge = settings.edge;
     const prevWPreset = settings.widthPreset;
     const prevHPreset = settings.heightPreset;
     const prevLaunch = settings.launchAtLogin;
+    const mergedWorkspace = patch.workspaceDir
+      ? normalizeWorkspacePath(patch.workspaceDir)
+      : settings.workspaceDir;
     settings = {
       ...settings,
       ...patch,
+      workspaceDir: mergedWorkspace,
       commands: { ...settings.commands, ...(patch.commands ?? {}) },
       harnessEnv: { ...settings.harnessEnv, ...(patch.harnessEnv ?? {}) },
       harnessModels: { ...settings.harnessModels, ...(patch.harnessModels ?? {}) },
@@ -686,7 +711,11 @@ function registerIpcHandlers(): void {
     };
     saveSettings(settings);
     acpController.setPermissionPolicy(settings.permissionPolicy);
-    acpController.setDesktopSettings(settings.desktopControlMode, settings.autoApproveDesktopActions);
+    acpController.setDesktopSettings(
+      settings.desktopControlMode,
+      settings.autoApproveDesktopActions,
+      settings.mcpComputerUseEnabled,
+    );
 
     if (patch.launchAtLogin !== undefined && patch.launchAtLogin !== prevLaunch) {
       applyLaunchAtLoginSetting(settings.launchAtLogin);
@@ -708,14 +737,24 @@ function registerIpcHandlers(): void {
     ) {
       applyWindowLayout(settings.widthPreset, settings.heightPreset);
     }
-    if (settings.workspaceDir !== prevWorkspace) {
+    if (settings.mcpComputerUseEnabled !== prevMcpEnabled) {
+      if (settings.mcpComputerUseEnabled) {
+        await ensureComputerUseBridge();
+      } else {
+        await stopComputerUseBridge();
+      }
+    }
+    if (normalizeWorkspacePath(settings.workspaceDir) !== prevWorkspace) {
       void refreshWorkspaceMentions();
-      await acpController.warmup(settings);
+      await acpController.setWorkspaceDir(settings.workspaceDir, settings);
       mainWindow?.webContents.send('app:workspace-changed', settings.workspaceDir);
     } else if (settings.harness !== prevHarness) {
       await acpController.warmup(settings);
-    } else if ((prevDesktopMode === 'off') !== (settings.desktopControlMode === 'off')) {
-      await acpController.detachActiveSession();
+    } else if (
+      (prevDesktopMode === 'off') !== (settings.desktopControlMode === 'off') ||
+      settings.mcpComputerUseEnabled !== prevMcpEnabled
+    ) {
+      await acpController.setMcpComputerUseEnabled(settings.mcpComputerUseEnabled);
     }
     return settings;
   });
@@ -739,11 +778,11 @@ function registerIpcHandlers(): void {
       properties: ['openDirectory'],
     });
     if (res.canceled || res.filePaths.length === 0) return null;
-    const chosen = res.filePaths[0];
+    const chosen = normalizeWorkspacePath(res.filePaths[0]);
     settings = { ...settings, workspaceDir: chosen };
     saveSettings(settings);
     void refreshWorkspaceMentions();
-    await acpController.warmup(settings);
+    await acpController.setWorkspaceDir(chosen, settings);
     mainWindow.webContents.send('app:workspace-changed', chosen);
     return chosen;
   });
@@ -817,6 +856,26 @@ function registerIpcHandlers(): void {
 
   ipcMain.handle('context:clipboard', (_ev, preferSelection?: boolean): ChatAttachment | null => {
     return readClipboardAttachment(Boolean(preferSelection));
+  });
+
+  ipcMain.on('context:clipboard-image-sync', (ev) => {
+    try {
+      const img = clipboard.readImage();
+      if (!img.isEmpty()) {
+        const encoded = encodeNativeImage(img, settings.screenshotQuality);
+        ev.returnValue = {
+          id: `att_paste_${Date.now()}`,
+          kind: 'image',
+          name: `clipboard-${Date.now()}.${encoded.mimeType === 'image/png' ? 'png' : 'jpg'}`,
+          mimeType: encoded.mimeType,
+          dataUrl: encoded.dataUrl,
+        } satisfies ChatAttachment;
+        return;
+      }
+    } catch {
+      // ignore clipboard read failure
+    }
+    ev.returnValue = null;
   });
 
   ipcMain.handle(
@@ -942,68 +1001,62 @@ function registerIpcHandlers(): void {
   ipcMain.handle('sessions:list', async () => {
     const deletedIds = loadDeletedSessionIds();
     const titleOverrides = loadSessionTitleOverrides();
-    const local = loadSessions()
-      .filter((s) => !deletedIds.has(s.id) && (s.turns?.length ?? 0) > 0)
+    const currentWs = normalizeWorkspacePath(settings.workspaceDir);
+    const local = loadSessions(currentWs, settings.harness)
+      .filter((s) => !deletedIds.has(s.id) && (s.turnCount ?? s.turns?.length ?? 0) > 0)
       .map((s) => (titleOverrides[s.id] ? { ...s, title: titleOverrides[s.id] } : s));
     try {
-      const remotes = await acpController.listRemoteSessions();
-      if (remotes.length > 0) {
+      const remoteRes = await acpController.listRemoteSessions();
+      if (remoteRes.supported) {
+        const remoteIds = new Set(remoteRes.sessions.map((r) => r.id));
+        pruneMissingRemoteSessions(settings.harness, currentWs, remoteIds);
         const localById = new Map(local.map((s) => [s.id, s]));
-        const seen = new Set<string>();
         const merged: SavedSession[] = [];
-        for (const rem of remotes) {
+        for (const rem of remoteRes.sessions) {
           if (deletedIds.has(rem.id)) continue;
-          seen.add(rem.id);
           const loc = localById.get(rem.id);
           const resolvedTitle = titleOverrides[rem.id] || rem.title || loc?.title || 'ACP Session';
-          if (loc) {
-            merged.push({
-              ...loc,
-              title: resolvedTitle,
-              updatedAt: Math.max(loc.updatedAt, rem.updatedAt),
-              isRemote: true,
-            });
-          } else {
-            merged.push({
-              id: rem.id,
-              title: resolvedTitle,
-              harness: settings.harness,
-              workspaceDir: settings.workspaceDir,
-              updatedAt: rem.updatedAt,
-              turns: [],
-              isRemote: true,
-            });
-          }
-        }
-        for (const loc of local) {
-          if (!seen.has(loc.id)) {
-            merged.push(loc);
-          }
+          merged.push({
+            id: rem.id,
+            title: resolvedTitle,
+            harness: settings.harness,
+            workspaceDir: currentWs,
+            updatedAt: loc ? Math.max(loc.updatedAt, rem.updatedAt) : rem.updatedAt,
+            turns: [],
+            turnCount: loc?.turnCount ?? loc?.turns?.length ?? 0,
+            isRemote: true,
+          });
         }
         return merged.sort((a, b) => b.updatedAt - a.updatedAt);
       }
     } catch {
-      // ignore
+      // ignore remote error and return workspace-scoped local list
     }
     return local.sort((a, b) => b.updatedAt - a.updatedAt);
+  });
+  ipcMain.handle('sessions:load-turns', (_ev, sessionId: string) => {
+    return loadSessionTurns(sessionId);
   });
   ipcMain.handle('sessions:load-remote', async (_ev, sessionId: string) => {
     const res = await acpController.loadRemoteSession(sessionId);
     if (res.ok && res.turns && res.turns.length > 0) {
       const titleOverrides = loadSessionTitleOverrides();
-      const local = loadSessions();
+      const currentWs = normalizeWorkspacePath(settings.workspaceDir);
+      const local = loadSessions(currentWs, settings.harness);
       let existing = local.find((s) => s.id === sessionId);
       if (!existing) {
         existing = {
           id: sessionId,
           title: titleOverrides[sessionId] || `ACP Session ${sessionId.slice(0, 8)}`,
           harness: settings.harness,
-          workspaceDir: settings.workspaceDir,
+          workspaceDir: currentWs,
           updatedAt: Date.now(),
           turns: res.turns,
+          turnCount: res.turns.length,
         };
       } else {
         existing.turns = res.turns;
+        existing.turnCount = res.turns.length;
         if (titleOverrides[sessionId]) existing.title = titleOverrides[sessionId];
         existing.updatedAt = Date.now();
       }
@@ -1091,27 +1144,44 @@ function registerIpcHandlers(): void {
   ipcMain.handle('speech:pick-model-file', async (): Promise<string | null> => {
     if (!mainWindow || mainWindow.isDestroyed()) return null;
     const res = await dialog.showOpenDialog(mainWindow, {
-      title: 'Select Whisper GGML / .bin Model File',
+      title: 'Select Speech Model File',
       defaultPath: settings.workspaceDir,
       properties: ['openFile'],
-      filters: [{ name: 'Whisper Model Files', extensions: ['bin', 'gguf', 'ggml'] }],
+      filters: [{ name: 'ASR Model Files', extensions: ['bin', 'gguf', 'ggml', 'onnx'] }],
     });
     if (res.canceled || res.filePaths.length === 0) return null;
     return res.filePaths[0];
   });
-  ipcMain.handle('speech:uninstall-runtime', () => {
-    return uninstallLocalWhisperRuntime();
+  ipcMain.handle('speech:pick-model-directory', async (): Promise<string | null> => {
+    if (!mainWindow || mainWindow.isDestroyed()) return null;
+    const res = await dialog.showOpenDialog(mainWindow, {
+      title: 'Select Extracted Sherpa-ONNX Model Directory',
+      defaultPath: settings.workspaceDir,
+      properties: ['openDirectory'],
+    });
+    if (res.canceled || res.filePaths.length === 0) return null;
+    return res.filePaths[0];
   });
-  ipcMain.handle('speech:save-cloud-key', (_ev, provider: 'gemini' | 'openai', apiKey: string) => {
-    const res = saveCloudSpeechKey(provider, apiKey);
-    if (res.ok) {
-      settings = { ...settings, speechConfigured: true };
-      saveSettings(settings);
-    }
-    return res;
+  ipcMain.handle('speech:uninstall-runtime', (_ev, engine?: SpeechEngineKind) => {
+    return uninstallLocalWhisperRuntime(engine);
   });
-  ipcMain.handle('speech:clear-cloud-key', (_ev, provider: 'gemini' | 'openai') => {
+  ipcMain.handle(
+    'speech:save-cloud-key',
+    (_ev, provider: CloudSpeechProvider, apiKey: string) => {
+      const res = saveCloudSpeechKey(provider, apiKey);
+      if (res.ok) {
+        settings = { ...settings, speechConfigured: true };
+        saveSettings(settings);
+      }
+      return res;
+    },
+  );
+  ipcMain.handle('speech:clear-cloud-key', (_ev, provider: CloudSpeechProvider) => {
     return clearCloudSpeechKey(provider);
+  });
+
+  ipcMain.handle('mcp:test-tools', async (): Promise<McpToolHealthItem[]> => {
+    return runMcpHealthProbe();
   });
 
   ipcMain.handle('git:glance', (_ev, workspaceDir?: string) =>
@@ -1239,6 +1309,227 @@ function registerIpcHandlers(): void {
   });
 }
 
+function getVirtualDesktopMetrics() {
+  const displays = screen.getAllDisplays();
+  const primary = screen.getPrimaryDisplay();
+  const sf = primary.scaleFactor || 1;
+  if (!displays.length) {
+    return {
+      width: primary.size.width,
+      height: primary.size.height,
+      scaleFactor: sf,
+      pixelWidth: Math.round(primary.size.width * sf),
+      pixelHeight: Math.round(primary.size.height * sf),
+    };
+  }
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  for (const d of displays) {
+    minX = Math.min(minX, d.bounds.x);
+    minY = Math.min(minY, d.bounds.y);
+    maxX = Math.max(maxX, d.bounds.x + d.bounds.width);
+    maxY = Math.max(maxY, d.bounds.y + d.bounds.height);
+  }
+  const width = Number.isFinite(minX) && maxX > minX ? Math.round(maxX - minX) : primary.size.width;
+  const height = Number.isFinite(minY) && maxY > minY ? Math.round(maxY - minY) : primary.size.height;
+  return {
+    width,
+    height,
+    scaleFactor: sf,
+    pixelWidth: Math.round(width * sf),
+    pixelHeight: Math.round(height * sf),
+  };
+}
+
+async function ensureComputerUseBridge(): Promise<ComputerUseBridgeHandle | null> {
+  if (computerUseBridge) return computerUseBridge;
+  try {
+    computerUseBridge = await startComputerUseBridge({
+      getScreenInfo: () => getVirtualDesktopMetrics(),
+      captureScreenshot: async (opts) => {
+        const desktop = getVirtualDesktopMetrics();
+        let img = await captureScreenNativeImage(
+          'fullscreen',
+          mainWindow,
+          settings.opacity ?? 1,
+        );
+        let size = img.getSize();
+        const screenWidth = size.width;
+        const screenHeight = size.height;
+        if (opts.region) {
+          const x = Math.max(0, Math.min(screenWidth - 1, Math.round(opts.region.x)));
+          const y = Math.max(0, Math.min(screenHeight - 1, Math.round(opts.region.y)));
+          const width = Math.max(1, Math.min(screenWidth - x, Math.round(opts.region.width)));
+          const height = Math.max(1, Math.min(screenHeight - y, Math.round(opts.region.height)));
+          img = img.crop({ x, y, width, height });
+          size = img.getSize();
+        }
+        const maxWidth =
+          typeof opts.maxWidth === 'number'
+            ? Math.max(320, Math.min(2560, Math.round(opts.maxWidth)))
+            : 1440;
+        if (size.width > maxWidth) {
+          img = img.resize({ width: maxWidth, quality: 'good' });
+          size = img.getSize();
+        }
+        const jpeg = img.toJPEG(82);
+        return {
+          ok: true,
+          screenWidth,
+          screenHeight,
+          logicalScreenWidth: desktop.width,
+          logicalScreenHeight: desktop.height,
+          imageWidth: size.width,
+          imageHeight: size.height,
+          mimeType: 'image/jpeg',
+          data: jpeg.toString('base64'),
+        };
+      },
+      readClipboard: () => clipboard.readText(),
+      writeClipboard: (text) => clipboard.writeText(text),
+      openUrl: async (url) => {
+        await shell.openExternal(url);
+      },
+      notify: (title, body) => {
+        if (Notification.isSupported()) {
+          new Notification({ title, body }).show();
+        }
+      },
+      annotateMarkup: (annotations) => {
+        openAgentMarkupOverlay(annotations);
+      },
+      clearMarkup: () => {
+        closeMarkupWindow();
+      },
+    });
+  } catch {
+    computerUseBridge = null;
+  }
+  return computerUseBridge;
+}
+
+async function stopComputerUseBridge(): Promise<void> {
+  if (!computerUseBridge) return;
+  const old = computerUseBridge;
+  computerUseBridge = null;
+  await old.close().catch(() => {});
+}
+
+async function runMcpHealthProbe(): Promise<McpToolHealthItem[]> {
+  const mcpPath = resolveComputerUseMcpPath();
+  if (!mcpPath) {
+    return [{ tool: 'mcp-server', ok: false, latencyMs: 0, detail: 'mcp-computer-use.js not found' }];
+  }
+  const bridge = await ensureComputerUseBridge();
+  const sysNode = resolveExecutable('node');
+  const useNode = Boolean(sysNode && fs.existsSync(sysNode));
+  const env: NodeJS.ProcessEnv = { ...process.env };
+  if (!useNode) env.ELECTRON_RUN_AS_NODE = '1';
+  if (bridge) {
+    env.CHAT_OVERLAY_BRIDGE_URL = bridge.url;
+    env.CHAT_OVERLAY_BRIDGE_TOKEN = bridge.token;
+  }
+
+  return new Promise<McpToolHealthItem[]>((resolve) => {
+    const child = spawn(useNode ? sysNode : process.execPath, [mcpPath], {
+      stdio: ['pipe', 'pipe', 'pipe'],
+      env,
+    });
+    const startedAt = new Map<number, number>();
+    const results: McpToolHealthItem[] = [];
+    let buffer = '';
+    let settled = false;
+
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(globalTimer);
+      try {
+        child.kill('SIGTERM');
+      } catch {}
+      resolve(results);
+    };
+
+    const globalTimer = setTimeout(() => {
+      results.push({ tool: 'probe-timeout', ok: false, latencyMs: 10000, detail: 'MCP health probe timed out' });
+      finish();
+    }, 10_000);
+
+    const call = (id: number, method: string, params: Record<string, unknown>) => {
+      startedAt.set(id, Date.now());
+      child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`);
+    };
+
+    const probes: Array<{ id: number; tool: string; args: Record<string, unknown> }> = [
+      { id: 3, tool: 'desktop_list_windows', args: {} },
+      { id: 4, tool: 'desktop_clipboard', args: { action: 'read' } },
+      { id: 5, tool: 'desktop_screenshot', args: { maxWidth: 640 } },
+      { id: 6, tool: 'desktop_mouse', args: { action: 'move', x: 500, y: 500 } },
+    ];
+    let probeIdx = 0;
+
+    const runNextProbe = () => {
+      if (probeIdx >= probes.length) {
+        finish();
+        return;
+      }
+      const p = probes[probeIdx++];
+      call(p.id, 'tools/call', { name: p.tool, arguments: p.args });
+    };
+
+    child.on('error', (err) => {
+      results.push({ tool: 'mcp-spawn', ok: false, latencyMs: 0, detail: err.message });
+      finish();
+    });
+
+    child.stdout.on('data', (chunk: Buffer) => {
+      buffer += chunk.toString('utf8');
+      let nl = buffer.indexOf('\n');
+      while (nl >= 0) {
+        const line = buffer.slice(0, nl).trim();
+        buffer = buffer.slice(nl + 1);
+        nl = buffer.indexOf('\n');
+        if (!line) continue;
+        let msg: Record<string, unknown>;
+        try {
+          msg = JSON.parse(line);
+        } catch {
+          continue;
+        }
+        const id = typeof msg.id === 'number' ? msg.id : -1;
+        if (id < 0) continue;
+        const latencyMs = Date.now() - (startedAt.get(id) ?? Date.now());
+
+        if (id === 1) {
+          call(2, 'tools/list', {});
+        } else if (id === 2) {
+          const r = msg.result as { tools?: Array<{ name: string }> } | undefined;
+          const count = Array.isArray(r?.tools) ? r.tools.length : 0;
+          results.push({ tool: 'tools/list', ok: count > 0, latencyMs, detail: `${count} tools registered` });
+          runNextProbe();
+        } else {
+          const p = probes.find((x) => x.id === id);
+          if (p) {
+            const r = msg.result as { isError?: boolean; content?: Array<{ text?: string }> } | undefined;
+            const ok = !msg.error && r?.isError !== true;
+            const detail =
+              r?.content?.find((c) => typeof c.text === 'string')?.text?.slice(0, 140) ||
+              (ok ? 'OK' : 'Failed');
+            results.push({ tool: p.tool, ok, latencyMs, detail });
+            runNextProbe();
+          }
+        }
+      }
+    });
+
+    child.once('spawn', () => {
+      call(1, 'initialize', { protocolVersion: '2024-11-05' });
+    });
+  });
+}
+
 const gotLock = AUDIT_DIR ? true : app.requestSingleInstanceLock();
 if (!gotLock) {
   app.quit();
@@ -1262,70 +1553,8 @@ if (!gotLock) {
       return true;
     });
 
-    try {
-      computerUseBridge = await startComputerUseBridge({
-        getScreenInfo: () => {
-          const primary = screen.getPrimaryDisplay();
-          return {
-            width: primary.size.width,
-            height: primary.size.height,
-            scaleFactor: primary.scaleFactor || 1,
-            pixelWidth: Math.round(primary.size.width * (primary.scaleFactor || 1)),
-            pixelHeight: Math.round(primary.size.height * (primary.scaleFactor || 1)),
-          };
-        },
-        captureScreenshot: async (opts) => {
-          const primary = screen.getPrimaryDisplay();
-          let img = await captureScreenNativeImage(
-            'fullscreen',
-            mainWindow,
-            settings.opacity ?? 1,
-          );
-          let size = img.getSize();
-          const screenWidth = size.width;
-          const screenHeight = size.height;
-          if (opts.region) {
-            const x = Math.max(0, Math.min(screenWidth - 1, Math.round(opts.region.x)));
-            const y = Math.max(0, Math.min(screenHeight - 1, Math.round(opts.region.y)));
-            const width = Math.max(1, Math.min(screenWidth - x, Math.round(opts.region.width)));
-            const height = Math.max(1, Math.min(screenHeight - y, Math.round(opts.region.height)));
-            img = img.crop({ x, y, width, height });
-            size = img.getSize();
-          }
-          const maxWidth =
-            typeof opts.maxWidth === 'number'
-              ? Math.max(320, Math.min(2560, Math.round(opts.maxWidth)))
-              : 1440;
-          if (size.width > maxWidth) {
-            img = img.resize({ width: maxWidth, quality: 'good' });
-            size = img.getSize();
-          }
-          const jpeg = img.toJPEG(82);
-          return {
-            ok: true,
-            screenWidth,
-            screenHeight,
-            logicalScreenWidth: primary.size.width,
-            logicalScreenHeight: primary.size.height,
-            imageWidth: size.width,
-            imageHeight: size.height,
-            mimeType: 'image/jpeg',
-            data: jpeg.toString('base64'),
-          };
-        },
-        readClipboard: () => clipboard.readText(),
-        writeClipboard: (text) => clipboard.writeText(text),
-        openUrl: async (url) => {
-          await shell.openExternal(url);
-        },
-        notify: (title, body) => {
-          if (Notification.isSupported()) {
-            new Notification({ title, body }).show();
-          }
-        },
-      });
-    } catch {
-      computerUseBridge = null;
+    if (settings.mcpComputerUseEnabled) {
+      await ensureComputerUseBridge();
     }
 
     acpController = new AcpAgentController(

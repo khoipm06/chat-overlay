@@ -9,6 +9,8 @@ import type {
   HarnessKind,
   SavedSession,
   SessionCatalog,
+  StoredTurn,
+  VerboseOutputMode,
 } from '../shared/types';
 import { HARNESS_LIST } from '../shared/types';
 import { bundledBinDir, managedBinDir, sanitizeDefaultWorkspaceDir } from './app-paths';
@@ -102,6 +104,8 @@ export function defaultSettings(): AppSettings {
     harnessEfforts: {},
     harnessModes: {},
     revertMode: 'workspace_and_chat',
+    verboseOutput: 'all',
+    mcpComputerUseEnabled: false,
     permissionPolicy: 'auto_read',
     desktopControlMode: 'confirm',
     autoApprovePermissions: false,
@@ -129,7 +133,7 @@ export function defaultSettings(): AppSettings {
     widthPreset: 'wide_25',
     heightPreset: 'balanced_78',
     launchAtLogin: false,
-    idleSleepMinutes: 15,
+    idleSleepMinutes: 3,
     shortcut: 'CommandOrControl+Alt+L',
     backupShortcut: 'Super+Shift+L',
     ghostShortcut: 'CommandOrControl+Alt+G',
@@ -276,6 +280,97 @@ export function sessionsFilePath(): string {
   return path.join(configDir(), 'sessions.json');
 }
 
+export function sessionsIndexFilePath(): string {
+  return path.join(configDir(), 'sessions_index.json');
+}
+
+export function sessionsDirPath(): string {
+  return path.join(configDir(), 'sessions');
+}
+
+function safeSessionFileName(id: string): string {
+  return id.replace(/[^A-Za-z0-9._-]/g, '_') || 'session';
+}
+
+export function sessionTurnsFilePath(id: string): string {
+  return path.join(sessionsDirPath(), `${safeSessionFileName(id)}.json`);
+}
+
+export function normalizeWorkspacePath(dir: string | undefined | null): string {
+  const raw = (dir || '').trim();
+  if (!raw) return '';
+  try {
+    if (fs.existsSync(raw)) {
+      return fs.realpathSync(raw);
+    }
+  } catch {
+    // ignore realpath failures
+  }
+  return path.resolve(raw);
+}
+
+const MAX_INLINE_DATA_URL_CHARS = 48 * 1024;
+
+function stripLargeTurnBlobs(turns: StoredTurn[]): StoredTurn[] {
+  return turns.map((turn) => ({
+    ...turn,
+    attachments: (turn.attachments || []).map((att) => {
+      if (att.dataUrl && att.dataUrl.length > MAX_INLINE_DATA_URL_CHARS) {
+        return {
+          id: att.id,
+          kind: att.kind,
+          name: att.name,
+          mimeType: att.mimeType,
+          path: att.path,
+        };
+      }
+      return att;
+    }),
+  }));
+}
+
+function writeAtomicJson(target: string, data: unknown): void {
+  fs.mkdirSync(path.dirname(target), { recursive: true });
+  const tmp = `${target}.${process.pid}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(data), 'utf8');
+  fs.renameSync(tmp, target);
+}
+
+function writeSessionsIndex(entries: SavedSession[]): void {
+  const stripped: SavedSession[] = entries.slice(0, 60).map((s) => ({
+    id: s.id,
+    title: s.title,
+    harness: s.harness,
+    workspaceDir: normalizeWorkspacePath(s.workspaceDir),
+    updatedAt: s.updatedAt,
+    turns: [],
+    turnCount: s.turnCount ?? s.turns?.length ?? 0,
+    isRemote: s.isRemote,
+  }));
+  writeAtomicJson(sessionsIndexFilePath(), stripped);
+}
+
+function migrateLegacySessionsIfNeeded(): void {
+  const idxPath = sessionsIndexFilePath();
+  if (fs.existsSync(idxPath)) return;
+  const legacyRaw = readWithMigration('sessions.json');
+  if (!legacyRaw) return;
+  try {
+    const parsed = JSON.parse(legacyRaw);
+    if (!Array.isArray(parsed)) return;
+    const legacy = parsed as SavedSession[];
+    for (const s of legacy) {
+      if (!s?.id) continue;
+      if (Array.isArray(s.turns) && s.turns.length > 0) {
+        writeAtomicJson(sessionTurnsFilePath(s.id), stripLargeTurnBlobs(s.turns));
+      }
+    }
+    writeSessionsIndex(legacy);
+  } catch {
+    // ignore malformed legacy sessions
+  }
+}
+
 export function loadSettings(): AppSettings {
   const defaults = defaultSettings();
   try {
@@ -323,6 +418,14 @@ export function loadSettings(): AppSettings {
       widthPreset,
       heightPreset,
       windowBounds: migratedBounds,
+      verboseOutput:
+        parsed.verboseOutput && ['all', 'hide_thinking', 'answer_only'].includes(parsed.verboseOutput)
+          ? (parsed.verboseOutput as VerboseOutputMode)
+          : defaults.verboseOutput,
+      mcpComputerUseEnabled:
+        typeof parsed.mcpComputerUseEnabled === 'boolean'
+          ? parsed.mcpComputerUseEnabled
+          : defaults.mcpComputerUseEnabled,
       permissionPolicy,
       autoApproveDesktopActions: parsed.autoApproveDesktopActions ?? defaults.autoApproveDesktopActions,
       speechMode: (parsed.speechMode && ['auto', 'local', 'cloud'].includes(parsed.speechMode)
@@ -361,24 +464,90 @@ export function saveSettings(settings: AppSettings): void {
   fs.writeFileSync(settingsFilePath(), JSON.stringify(settings, null, 2), 'utf8');
 }
 
-export function loadSessions(): SavedSession[] {
+export function loadSessionTurns(sessionId: string): StoredTurn[] {
+  if (!sessionId) return [];
+  migrateLegacySessionsIfNeeded();
   try {
-    const raw = readWithMigration('sessions.json');
-    if (!raw) return [];
-    const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? (parsed as SavedSession[]) : [];
+    const p = sessionTurnsFilePath(sessionId);
+    if (fs.existsSync(p)) {
+      const parsed = JSON.parse(fs.readFileSync(p, 'utf8'));
+      if (Array.isArray(parsed)) return parsed as StoredTurn[];
+    }
+  } catch {
+    // ignore read error
+  }
+  return [];
+}
+
+export function loadSessions(workspaceDir?: string, harness?: HarnessKind): SavedSession[] {
+  migrateLegacySessionsIfNeeded();
+  try {
+    const idxPath = sessionsIndexFilePath();
+    if (!fs.existsSync(idxPath)) return [];
+    const parsed = JSON.parse(fs.readFileSync(idxPath, 'utf8'));
+    if (!Array.isArray(parsed)) return [];
+    const targetWs = workspaceDir ? normalizeWorkspacePath(workspaceDir) : '';
+    return (parsed as SavedSession[])
+      .map((s) => ({
+        ...s,
+        workspaceDir: normalizeWorkspacePath(s.workspaceDir),
+        turns: Array.isArray(s.turns) ? s.turns : [],
+        turnCount: s.turnCount ?? s.turns?.length ?? 0,
+      }))
+      .filter((s) => {
+        if (targetWs && s.workspaceDir !== targetWs) return false;
+        if (harness && s.harness !== harness) return false;
+        return true;
+      });
   } catch {
     return [];
   }
 }
 
 export function saveSessionRecord(session: SavedSession): SavedSession[] {
+  migrateLegacySessionsIfNeeded();
   unmarkDeletedSessionId(session.id);
+  const normalizedWs = normalizeWorkspacePath(session.workspaceDir);
+  const turns = Array.isArray(session.turns) ? stripLargeTurnBlobs(session.turns) : [];
+  if (turns.length > 0) {
+    writeAtomicJson(sessionTurnsFilePath(session.id), turns);
+  }
+  const indexEntry: SavedSession = {
+    ...session,
+    workspaceDir: normalizedWs,
+    turns: [],
+    turnCount: session.turnCount ?? turns.length,
+  };
   const existing = loadSessions().filter((s) => s.id !== session.id);
-  const next = [session, ...existing].slice(0, 40);
-  fs.mkdirSync(configDir(), { recursive: true });
-  fs.writeFileSync(sessionsFilePath(), JSON.stringify(next, null, 2), 'utf8');
+  const next = [indexEntry, ...existing].slice(0, 60);
+  writeSessionsIndex(next);
   return next;
+}
+
+export function pruneMissingRemoteSessions(
+  harness: HarnessKind,
+  workspaceDir: string,
+  activeRemoteIds: Set<string>,
+): void {
+  migrateLegacySessionsIfNeeded();
+  const targetWs = normalizeWorkspacePath(workspaceDir);
+  const all = loadSessions();
+  const kept: SavedSession[] = [];
+  let changed = false;
+  for (const s of all) {
+    const sameScope = s.harness === harness && s.workspaceDir === targetWs;
+    if (sameScope && !activeRemoteIds.has(s.id)) {
+      changed = true;
+      try {
+        fs.rmSync(sessionTurnsFilePath(s.id), { force: true });
+      } catch {}
+      continue;
+    }
+    kept.push(s);
+  }
+  if (changed) {
+    writeSessionsIndex(kept);
+  }
 }
 
 export function deletedSessionsFilePath(): string {
@@ -458,14 +627,20 @@ export function syncLinuxAutostartDesktopFile(
 }
 
 export function deleteSessionRecord(sessionId: string): SavedSession[] {
+  migrateLegacySessionsIfNeeded();
   recordDeletedSessionId(sessionId);
+  try {
+    fs.rmSync(sessionTurnsFilePath(sessionId), { force: true });
+  } catch {
+    // ignore
+  }
   const next = loadSessions().filter((s) => s.id !== sessionId);
-  fs.mkdirSync(configDir(), { recursive: true });
-  fs.writeFileSync(sessionsFilePath(), JSON.stringify(next, null, 2), 'utf8');
+  writeSessionsIndex(next);
   return next;
 }
 
 export function renameSessionRecord(sessionId: string, newTitle: string): SavedSession[] {
+  migrateLegacySessionsIfNeeded();
   const clean = newTitle.trim();
   if (!clean) return loadSessions();
   saveSessionTitleOverride(sessionId, clean);
@@ -479,8 +654,7 @@ export function renameSessionRecord(sessionId: string, newTitle: string): SavedS
     return s;
   });
   if (changed) {
-    fs.mkdirSync(configDir(), { recursive: true });
-    fs.writeFileSync(sessionsFilePath(), JSON.stringify(next, null, 2), 'utf8');
+    writeSessionsIndex(next);
   }
   return next;
 }

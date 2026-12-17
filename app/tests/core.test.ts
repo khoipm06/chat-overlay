@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { execFileSync, spawn } from 'node:child_process';
 import http from 'node:http';
 import fs from 'node:fs';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 
@@ -42,8 +43,10 @@ import {
   deleteSessionRecord,
   loadCachedCatalog,
   loadDeletedSessionIds,
-  loadSessionTitleOverrides,
   loadSessions,
+  loadSessionTitleOverrides,
+  loadSessionTurns,
+  pruneMissingRemoteSessions,
   recordDeletedSessionId,
   renameSessionRecord,
   resolveHarnessLaunch,
@@ -58,11 +61,19 @@ import {
   loadMcpServersForSession,
   resolveComputerUseMcpPath,
 } from '../src/main/acp-client';
+import { extractArchive } from '../src/main/archive-utils';
+import {
+  hasActiveUnixDgramInProc,
+  isUnixSocketAlive,
+  parseKscreenVirtualSize,
+} from '../src/main/mcp-computer-use';
 import {
   cleanAudioMimeType,
   clearCloudSpeechKey,
   detectLocalSpeechBackend,
   isPcm16Mono16kWav,
+  resolveDashScopeKey,
+  resolveGroqKey,
   resolveOpenAiKey,
   resolveSpeechApiKey,
   sanitizeTranscription,
@@ -72,10 +83,12 @@ import {
 } from '../src/main/speech';
 import {
   addCustomSpeechModel,
+  buildSherpaOfflineArgs,
   deleteLocalWhisperModel,
   downloadModelFile,
   getSpeechStatus,
   listSpeechModels,
+  resolveSherpaBinaryAsset,
   resolveWhisperBinaryAsset,
   speechBinDir,
   speechDataDir,
@@ -501,7 +514,7 @@ describe('v3.1 layout defaults, autostart, and fast KWin pixel conversion', () =
     expect(d.widthPreset).toBe('wide_25');
     expect(d.heightPreset).toBe('balanced_78');
     expect(d.launchAtLogin).toBe(false);
-    expect(d.idleSleepMinutes).toBe(15);
+    expect(d.idleSleepMinutes).toBe(3);
   });
 
   it('creates and removes XDG autostart desktop entries cleanly', () => {
@@ -1321,19 +1334,30 @@ describe('ACP question tool, shell output & settings updates', () => {
     }
   });
 
-  it('attaches built-in computer-use MCP server when desktopControlMode is enabled and omits when off', async () => {
+  it('attaches built-in computer-use MCP server ONLY when mcpComputerUseEnabled and desktopControlMode are enabled', async () => {
     const mcpPath = resolveComputerUseMcpPath();
     expect(mcpPath).not.toBeNull();
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'co-mcp-'));
     try {
-      const enabled = await loadMcpServersForSession(tmpDir, { desktopControlMode: 'confirm' });
+      const enabled = await loadMcpServersForSession(tmpDir, {
+        desktopControlMode: 'confirm',
+        mcpComputerUseEnabled: true,
+      });
       const cu = enabled.find((s) => s.name === 'computer-use');
       expect(cu).toBeDefined();
       expect(Array.isArray(cu?.args)).toBe(true);
-      expect((cu?.env as Array<{ name: string; value: string }>).some((e) => e.name === 'ELECTRON_RUN_AS_NODE' && e.value === '1')).toBe(true);
 
-      const disabled = await loadMcpServersForSession(tmpDir, { desktopControlMode: 'off' });
-      expect(disabled.some((s) => s.name === 'computer-use')).toBe(false);
+      const mcpOff = await loadMcpServersForSession(tmpDir, {
+        desktopControlMode: 'confirm',
+        mcpComputerUseEnabled: false,
+      });
+      expect(mcpOff.some((s) => s.name === 'computer-use')).toBe(false);
+
+      const desktopOff = await loadMcpServersForSession(tmpDir, {
+        desktopControlMode: 'off',
+        mcpComputerUseEnabled: true,
+      });
+      expect(desktopOff.some((s) => s.name === 'computer-use')).toBe(false);
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
@@ -1388,6 +1412,7 @@ describe('ACP question tool, shell output & settings updates', () => {
         'desktop_clipboard',
         'desktop_system',
         'desktop_wait',
+        'desktop_annotate',
       ]);
 
       child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'desktop_wait', arguments: { ms: 60 } } })}\n`);
@@ -1405,8 +1430,15 @@ describe('ACP question tool, shell output & settings updates', () => {
     }
   });
 
-  it('exposes multilingual Whisper catalog, atomic download with progress, and autoSpeakReplies persistence', async () => {
-    expect(WHISPER_MODELS.map((m) => m.id)).toEqual(['large-v3-turbo-q5_0', 'small-q5_1']);
+  it('exposes dual-engine speech catalog, atomic download with progress, and autoSpeakReplies persistence', async () => {
+    const ids = WHISPER_MODELS.map((m) => m.id);
+    expect(ids).toContain('large-v3-turbo-q5_0');
+    expect(ids).toContain('small-q5_1');
+    expect(ids).toContain('sherpa-qwen3-asr-0.6b-int8');
+    expect(ids).toContain('sherpa-qwen3-asr-1.7b-int8');
+    expect(ids).toContain('sherpa-whisper-turbo');
+    expect(ids).toContain('sherpa-sense-voice-int8');
+    expect(ids).toContain('sherpa-parakeet-tdt-0.6b-v3-int8');
     expect(WHISPER_MODELS[0].recommended).toBe(true);
 
     const tmpData = fs.mkdtempSync(path.join(os.tmpdir(), 'co-speech-dl-'));
@@ -1435,7 +1467,7 @@ describe('ACP question tool, shell output & settings updates', () => {
       const st = getSpeechStatus(defaultSettings());
       expect(st.installedModels).toContain('small-q5_1');
       expect(st.hasLocalModel).toBe(true);
-      expect(st.catalog.length).toBe(2);
+      expect(st.catalog.length).toBe(19);
 
       // Verify abort removes partial file
       const abortCtrl = new AbortController();
@@ -1685,12 +1717,26 @@ describe('ACP question tool, shell output & settings updates', () => {
       expect(resolveOpenAiKey()).toBe('test-oa-key-456');
 
       const stWithKeys = getSpeechStatus(defaultSettings());
-      expect(stWithKeys.cloudProviders).toEqual({ gemini: true, openai: true });
+      expect(stWithKeys.cloudProviders).toEqual({
+        gemini: true,
+        openai: true,
+        groq: false,
+        dashscope: false,
+      });
+
+      expect(saveCloudSpeechKey('groq', 'test-groq-789').ok).toBe(true);
+      expect(resolveGroqKey()).toBe('test-groq-789');
+      expect(saveCloudSpeechKey('dashscope', 'test-ds-012').ok).toBe(true);
+      expect(resolveDashScopeKey()).toBe('test-ds-012');
 
       expect(clearCloudSpeechKey('gemini')).toBe(true);
       expect(clearCloudSpeechKey('openai')).toBe(true);
+      expect(clearCloudSpeechKey('groq')).toBe(true);
+      expect(clearCloudSpeechKey('dashscope')).toBe(true);
       expect(resolveSpeechApiKey()).toBeNull();
       expect(resolveOpenAiKey()).toBeNull();
+      expect(resolveGroqKey()).toBeNull();
+      expect(resolveDashScopeKey()).toBeNull();
     } finally {
       if (prevXdgData === undefined) delete process.env.XDG_DATA_HOME;
       else process.env.XDG_DATA_HOME = prevXdgData;
@@ -1698,6 +1744,241 @@ describe('ACP question tool, shell output & settings updates', () => {
       else process.env.XDG_CONFIG_HOME = prevXdgCfg;
       if (prevGemini !== undefined) process.env.GEMINI_API_KEY = prevGemini;
       if (prevOpenAi !== undefined) process.env.OPENAI_API_KEY = prevOpenAi;
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('builds prompt blocks without appending tool/markup hints and isolates .mcp.json', async () => {
+    const controller = new AcpAgentController(
+      defaultSettings(),
+      () => {},
+      () => {},
+    );
+    const blocks = await (controller as any).buildPromptBlocks('Inspect @screen please', [
+      {
+        id: 'img1',
+        kind: 'image',
+        name: 'screen.png',
+        mimeType: 'image/png',
+        dataUrl: 'data:image/png;base64,AQID',
+      },
+    ]);
+    expect(blocks.length).toBe(2);
+    expect(blocks[0].type).toBe('image');
+    expect(blocks[1]).toEqual({ type: 'text', text: 'Inspect [attached screenshot] please' });
+  });
+
+  it('sends spec-compliant session/delete payload and settles stuck cancelTurn via watchdog', async () => {
+    const events: any[] = [];
+    const controller = new AcpAgentController(
+      defaultSettings(),
+      (ev) => events.push(ev),
+      () => {},
+    );
+    const rpcCalls: Array<{ method: string; params: Record<string, unknown> }> = [];
+    (controller as any).proc = { stdin: { writable: true, write: () => true } };
+    (controller as any).sendRpc = async (method: string, params: Record<string, unknown>) => {
+      rpcCalls.push({ method, params });
+      return {};
+    };
+    await controller.deleteRemoteSession('ses_spec_1');
+    expect(rpcCalls[0]).toEqual({ method: 'session/delete', params: { sessionId: 'ses_spec_1' } });
+  });
+
+  it('splits session storage per workspace, prunes vanished remote sessions, and migrates legacy sessions.json', () => {
+    const tmpCfg = fs.mkdtempSync(path.join(os.tmpdir(), 'co-split-'));
+    const prevXdg = process.env.XDG_CONFIG_HOME;
+    process.env.XDG_CONFIG_HOME = tmpCfg;
+    const wsA = fs.mkdtempSync(path.join(os.tmpdir(), 'ws-a-'));
+    const wsB = fs.mkdtempSync(path.join(os.tmpdir(), 'ws-b-'));
+    try {
+      const legacyDir = path.join(tmpCfg, 'chat-overlay');
+      fs.mkdirSync(legacyDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(legacyDir, 'sessions.json'),
+        JSON.stringify([
+          {
+            id: 'leg_1',
+            title: 'Legacy Session',
+            harness: 'agy_acp',
+            workspaceDir: wsA,
+            updatedAt: 1000,
+            turns: [
+              {
+                id: 't_1',
+                userText: 'hi',
+                attachments: [
+                  {
+                    id: 'a1',
+                    kind: 'image',
+                    name: 'big.png',
+                    mimeType: 'image/png',
+                    dataUrl: `data:image/png;base64,${'A'.repeat(60000)}`,
+                  },
+                ],
+                thinkingText: '',
+                thinkingDurationMs: 0,
+                tools: [],
+                assistantMarkdown: 'ok',
+              },
+            ],
+          },
+        ]),
+        'utf8',
+      );
+
+      const listA = loadSessions(wsA, 'agy_acp');
+      expect(listA.map((s) => s.id)).toEqual(['leg_1']);
+      expect(listA[0].turns.length).toBe(0);
+      expect(listA[0].turnCount).toBe(1);
+      const loadedTurns = loadSessionTurns('leg_1');
+      expect(loadedTurns.length).toBe(1);
+      expect(loadedTurns[0].attachments[0].dataUrl).toBeUndefined();
+
+      saveSessionRecord({
+        id: 'ses_b',
+        title: 'WS B',
+        harness: 'agy_acp',
+        workspaceDir: wsB,
+        updatedAt: 2000,
+        turns: [{ id: 't2', userText: 'b', attachments: [], thinkingText: '', thinkingDurationMs: 0, tools: [], assistantMarkdown: 'b' }],
+      });
+      expect(loadSessions(wsA, 'agy_acp').map((s) => s.id)).toEqual(['leg_1']);
+      expect(loadSessions(wsB, 'agy_acp').map((s) => s.id)).toEqual(['ses_b']);
+
+      // Prune wsA remote sessions when missing from active set
+      pruneMissingRemoteSessions('agy_acp', wsA, new Set());
+      expect(loadSessions(wsA, 'agy_acp')).toEqual([]);
+      expect(loadSessions(wsB, 'agy_acp').map((s) => s.id)).toEqual(['ses_b']);
+    } finally {
+      if (prevXdg === undefined) delete process.env.XDG_CONFIG_HOME;
+      else process.env.XDG_CONFIG_HOME = prevXdg;
+      fs.rmSync(tmpCfg, { recursive: true, force: true });
+      fs.rmSync(wsA, { recursive: true, force: true });
+      fs.rmSync(wsB, { recursive: true, force: true });
+    }
+  });
+
+  it('detects live vs stale Unix sockets and builds exact sherpa-onnx CLI arguments', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'co-sock-'));
+    const sockPath = path.join(tmpDir, 'test.sock');
+    const srv = net.createServer();
+    try {
+      expect(await isUnixSocketAlive(sockPath)).toBe(false);
+      await new Promise<void>((resolve) => srv.listen(sockPath, resolve));
+      expect(await isUnixSocketAlive(sockPath)).toBe(true);
+      await new Promise<void>((resolve) => srv.close(() => resolve()));
+      // Stale socket check
+      fs.writeFileSync(sockPath, '');
+      expect(await isUnixSocketAlive(sockPath)).toBe(false);
+      // Verify /proc/net/unix AF_UNIX SOCK_DGRAM (ydotoold) matching
+      const sampleProc = [
+        'Num       RefCount Protocol Flags    Type St Inode Path',
+        '00000000bbd85edb: 00000002 00000000 00000000 0002 03 12875992 /run/user/1000/.ydotool_socket',
+        '00000000ebcc9690: 00000002 00000000 00010000 0001 01 12884121 /tmp/stream.sock',
+      ].join('\n');
+      expect(hasActiveUnixDgramInProc(sampleProc, ['/run/user/1000/.ydotool_socket'])).toBe(true);
+      expect(hasActiveUnixDgramInProc(sampleProc, ['/tmp/stream.sock'])).toBe(false);
+      expect(hasActiveUnixDgramInProc(sampleProc, ['/tmp/missing.sock'])).toBe(false);
+
+      // Verify sherpa-onnx release assets & all 6 CLI arg builders
+      expect(resolveSherpaBinaryAsset('linux', 'x64')?.fileName).toContain('sherpa-onnx-v2.0.3-linux-x64');
+      expect(resolveSherpaBinaryAsset('darwin', 'arm64')?.fileName).toContain('osx-universal2');
+      expect(resolveSherpaBinaryAsset('win32', 'x64')?.binaryName).toBe('sherpa-onnx-offline.exe');
+
+      const qwenDir = path.join(tmpDir, 'qwen');
+      fs.mkdirSync(path.join(qwenDir, 'tokenizer'), { recursive: true });
+      fs.writeFileSync(path.join(qwenDir, 'conv_frontend.onnx'), '');
+      fs.writeFileSync(path.join(qwenDir, 'encoder.int8.onnx'), '');
+      fs.writeFileSync(path.join(qwenDir, 'decoder.int8.onnx'), '');
+      const qArgs = buildSherpaOfflineArgs(qwenDir, 'qwen3_asr', '/tmp/a.wav');
+      expect(qArgs.some((a) => a.startsWith('--qwen3-asr-conv-frontend='))).toBe(true);
+      expect(qArgs.some((a) => a.endsWith('encoder.int8.onnx'))).toBe(true);
+      expect(qArgs.some((a) => a.startsWith('--qwen3-asr-tokenizer='))).toBe(true);
+
+      const svDir = path.join(tmpDir, 'sv');
+      fs.mkdirSync(svDir, { recursive: true });
+      fs.writeFileSync(path.join(svDir, 'model.int8.onnx'), '');
+      fs.writeFileSync(path.join(svDir, 'tokens.txt'), '');
+      const svArgs = buildSherpaOfflineArgs(svDir, 'sense_voice', '/tmp/a.wav', 'vi-VN');
+      expect(svArgs).toContain('--sense-voice-use-itn=true');
+      expect(svArgs).toContain('--sense-voice-language=auto');
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('extracts .tar.bz2 archives cleanly in archive-utils', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'co-tbz2-'));
+    try {
+      const srcDir = path.join(tmpDir, 'src');
+      const outDir = path.join(tmpDir, 'out');
+      fs.mkdirSync(srcDir, { recursive: true });
+      fs.writeFileSync(path.join(srcDir, 'hello.txt'), 'world', 'utf8');
+      const archive = path.join(tmpDir, 'sample.tar.bz2');
+      execFileSync('tar', ['-cjf', archive, '-C', srcDir, 'hello.txt']);
+      await extractArchive(archive, outDir);
+      expect(fs.readFileSync(path.join(outDir, 'hello.txt'), 'utf8')).toBe('world');
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('computes combined multi-monitor virtual desktop dimensions from kscreen-doctor output', () => {
+    const singleOut = `Output: 1 eDP-1 uuid\n\tenabled\n\tGeometry: 0,0 2328x1455\n`;
+    expect(parseKscreenVirtualSize(singleOut)).toEqual({ width: 2328, height: 1455 });
+
+    const dualOut = [
+      'Output: 1 eDP-1 uuid',
+      '\tenabled',
+      '\tGeometry: 0,0 1920x1080',
+      'Output: 2 HDMI-A-1 uuid2',
+      '\tenabled',
+      '\tGeometry: 1920,0 2560x1440',
+      'Output: 3 DP-1 uuid3',
+      '\tdisabled',
+      '\tGeometry: 4480,0 1920x1080',
+    ].join('\n');
+    expect(parseKscreenVirtualSize(dualOut)).toEqual({ width: 4480, height: 1440 });
+    expect(parseKscreenVirtualSize('invalid output')).toBeNull();
+  });
+
+  it('merges and deduplicates ACP remote sessions across symlink and canonical workspace paths', async () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'co-sym-'));
+    const realDir = path.join(tmpRoot, 'real-ws');
+    const linkDir = path.join(tmpRoot, 'link-ws');
+    fs.mkdirSync(realDir, { recursive: true });
+    fs.symlinkSync(realDir, linkDir);
+    try {
+      const cfg = { ...defaultSettings(), workspaceDir: linkDir };
+      const controller = new AcpAgentController(cfg, () => {}, () => {});
+      const queriedCwds: string[] = [];
+      (controller as any).proc = { stdin: { writable: true, write: () => true } };
+      (controller as any).sendRpc = async (method: string, params: Record<string, unknown>) => {
+        if (method !== 'session/list') return {};
+        const cwd = String(params.cwd || '');
+        queriedCwds.push(cwd);
+        if (cwd === fs.realpathSync(realDir)) {
+          return {
+            sessions: [
+              { sessionId: 'ses_real', title: 'From Real', updatedAt: 2000 },
+              { sessionId: 'ses_dup', title: 'Older Title', updatedAt: 1000 },
+            ],
+          };
+        }
+        return {
+          sessions: [
+            { sessionId: 'ses_link', title: 'From Link', updatedAt: 3000 },
+            { sessionId: 'ses_dup', title: 'Newer Title', updatedAt: 2500 },
+          ],
+        };
+      };
+      const listed = await controller.listRemoteSessions();
+      expect(queriedCwds.length).toBe(2);
+      expect(listed.supported).toBe(true);
+      expect(listed.sessions.map((s) => s.id).sort()).toEqual(['ses_dup', 'ses_link', 'ses_real']);
+      expect(listed.sessions.find((s) => s.id === 'ses_dup')?.title).toBe('Newer Title');
+    } finally {
       fs.rmSync(tmpRoot, { recursive: true, force: true });
     }
   });

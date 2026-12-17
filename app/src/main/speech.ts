@@ -2,10 +2,13 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import type { AppSettings, SpeechMode } from '../shared/types';
+import type { AppSettings, CloudSpeechProvider, SpeechMode } from '../shared/types';
 import { configDir } from './settings';
 import {
+  buildSherpaOfflineArgs,
   ensureManagedWhisperServer,
+  findManagedSherpaBinary,
+  listSpeechModels,
   resolveActiveModelPath,
   speechBinDir,
   speechModelsDir,
@@ -101,12 +104,41 @@ export function resolveOpenAiKey(): string | null {
   return null;
 }
 
+export function resolveGroqKey(): string | null {
+  if (process.env.GROQ_API_KEY?.trim()) return process.env.GROQ_API_KEY.trim();
+  const voiceJson = path.join(configDir(), 'voice.json');
+  if (fs.existsSync(voiceJson)) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(voiceJson, 'utf8'));
+      if (parsed.groqApiKey && typeof parsed.groqApiKey === 'string' && parsed.groqApiKey.trim()) {
+        return parsed.groqApiKey.trim();
+      }
+    } catch {}
+  }
+  return null;
+}
+
+export function resolveDashScopeKey(): string | null {
+  if (process.env.DASHSCOPE_API_KEY?.trim()) return process.env.DASHSCOPE_API_KEY.trim();
+  if (process.env.QWEN_API_KEY?.trim()) return process.env.QWEN_API_KEY.trim();
+  const voiceJson = path.join(configDir(), 'voice.json');
+  if (fs.existsSync(voiceJson)) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(voiceJson, 'utf8'));
+      if (parsed.dashscopeApiKey && typeof parsed.dashscopeApiKey === 'string' && parsed.dashscopeApiKey.trim()) {
+        return parsed.dashscopeApiKey.trim();
+      }
+    } catch {}
+  }
+  return null;
+}
+
 export function voiceConfigFilePath(): string {
   return path.join(configDir(), 'voice.json');
 }
 
 export function saveCloudSpeechKey(
-  provider: 'gemini' | 'openai',
+  provider: CloudSpeechProvider,
   apiKey: string,
 ): { ok: boolean; error?: string } {
   const cleaned = apiKey.trim();
@@ -127,8 +159,12 @@ export function saveCloudSpeechKey(
   }
   if (provider === 'gemini') {
     existing.geminiApiKey = cleaned;
-  } else {
+  } else if (provider === 'openai') {
     existing.openaiApiKey = cleaned;
+  } else if (provider === 'groq') {
+    existing.groqApiKey = cleaned;
+  } else if (provider === 'dashscope') {
+    existing.dashscopeApiKey = cleaned;
   }
   fs.mkdirSync(configDir(), { recursive: true });
   const tmpTarget = `${target}.tmp`;
@@ -147,7 +183,7 @@ export function saveCloudSpeechKey(
   return { ok: true };
 }
 
-export function clearCloudSpeechKey(provider: 'gemini' | 'openai'): boolean {
+export function clearCloudSpeechKey(provider: CloudSpeechProvider): boolean {
   const target = voiceConfigFilePath();
   if (!fs.existsSync(target)) return false;
   try {
@@ -157,9 +193,13 @@ export function clearCloudSpeechKey(provider: 'gemini' | 'openai'): boolean {
     if (provider === 'gemini') {
       delete obj.apiKey;
       delete obj.geminiApiKey;
-    } else {
+    } else if (provider === 'openai') {
       delete obj.openaiApiKey;
       delete obj.openaiKey;
+    } else if (provider === 'groq') {
+      delete obj.groqApiKey;
+    } else if (provider === 'dashscope') {
+      delete obj.dashscopeApiKey;
     }
     const tmpTarget = `${target}.tmp`;
     fs.writeFileSync(tmpTarget, JSON.stringify(obj, null, 2), { encoding: 'utf8', mode: 0o600 });
@@ -694,7 +734,48 @@ export async function transcribeLocalSpeech(
       return httpRes;
     }
 
-    // 3. Managed warm whisper-server (sub-second latency, keeps model loaded with 5m idle sleep)
+    // 3. Active local speech model dispatch (sherpa-onnx or managed warm whisper-server)
+    const activeEntry = listSpeechModels(mergedOptions.model).find((m) => m.active && m.installed);
+    if (activeEntry?.engine === 'sherpa_onnx' && activeEntry.resolvedPath) {
+      const sherpaBin =
+        findManagedSherpaBinary() || findExecutableInPath(['sherpa-onnx-offline', 'sherpa-onnx']);
+      if (sherpaBin) {
+        const sherpaArgs = buildSherpaOfflineArgs(
+          activeEntry.resolvedPath,
+          activeEntry.sherpaKind,
+          targetWav,
+          mergedOptions.language,
+        );
+        const sherpaRes = await runProcessWithTimeout(sherpaBin, sherpaArgs, 45_000);
+        if (sherpaRes.ok) {
+          let parsedText = '';
+          const lines = sherpaRes.stdout.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+          for (const line of lines) {
+            if (line.startsWith('{')) {
+              try {
+                const obj = JSON.parse(line) as { text?: string };
+                if (typeof obj.text === 'string' && obj.text.trim()) {
+                  parsedText += (parsedText ? ' ' : '') + obj.text.trim();
+                }
+              } catch {
+                // ignore non-json line
+              }
+            }
+          }
+          const finalText = sanitizeTranscription(parsedText || sherpaRes.stdout);
+          if (finalText && onProgress) {
+            onProgress(finalText, finalText);
+          }
+          return { ok: true, text: finalText, engine: 'local' };
+        }
+        return {
+          ok: false,
+          error: `sherpa-onnx exited with code ${sherpaRes.exitCode}: ${(sherpaRes.stderr || sherpaRes.stdout).slice(0, 180)}`,
+        };
+      }
+    }
+
+    // Managed warm whisper-server (sub-second latency, keeps model loaded with idle sleep)
     const activeModel = findWhisperCppModel(mergedOptions.model);
     if (activeModel) {
       const managedUrl = await ensureManagedWhisperServer(activeModel);
@@ -983,7 +1064,7 @@ export async function transcribeAudio(
     }
   }
 
-  // Secondary fallback: OpenAI Whisper
+  // Secondary cloud provider: OpenAI Whisper
   const openAiKey = resolveOpenAiKey();
   if (openAiKey) {
     try {
@@ -1025,6 +1106,102 @@ export async function transcribeAudio(
       cloudError = `OpenAI Whisper API error (${res.status}): ${errorText.slice(0, 180)}`;
     } catch (err: any) {
       cloudError = err?.message || 'Failed to call Whisper transcription service';
+    }
+  }
+
+  // Tertiary cloud provider: Groq Whisper Large-v3-Turbo
+  const groqKey = resolveGroqKey();
+  if (groqKey) {
+    try {
+      const mimeType = cleanAudioMimeType(effectiveOptions.mimeType);
+      const ext = mimeType.includes('wav') ? 'wav' : mimeType.includes('ogg') ? 'ogg' : 'webm';
+      const audioBuffer = Buffer.from(effectiveOptions.data, 'base64');
+
+      const formData = new FormData();
+      formData.append(
+        'file',
+        new Blob([new Uint8Array(audioBuffer)], { type: mimeType }),
+        `audio.${ext}`,
+      );
+      formData.append('model', 'whisper-large-v3-turbo');
+      formData.append('temperature', '0.0');
+      if (effectiveOptions.language && effectiveOptions.language !== 'auto') {
+        formData.append('language', effectiveOptions.language.split('-')[0]);
+      }
+
+      const res = await fetch('https://api.groq.com/openai/v1/audio/transcriptions', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${groqKey}` },
+        body: formData,
+        signal: AbortSignal.timeout(20_000),
+      });
+
+      if (res.ok) {
+        const data = (await res.json()) as any;
+        const text = sanitizeTranscription(data.text || '');
+        if (text && onProgress) {
+          onProgress(text, text);
+        }
+        return { ok: true, text, engine: 'cloud' };
+      }
+      const errorText = await res.text();
+      cloudError = `Groq Whisper API error (${res.status}): ${errorText.slice(0, 180)}`;
+    } catch (err: any) {
+      cloudError = err?.message || 'Failed to call Groq Whisper service';
+    }
+  }
+
+  // Quaternary cloud provider: Qwen / DashScope ASR
+  const dashScopeKey = resolveDashScopeKey();
+  if (dashScopeKey) {
+    try {
+      const mimeType = cleanAudioMimeType(effectiveOptions.mimeType);
+      const res = await fetch('https://dashscope-intl.aliyuncs.com/compatible-mode/v1/chat/completions', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${dashScopeKey}`,
+        },
+        body: JSON.stringify({
+          model: 'qwen3-asr-flash',
+          messages: [
+            {
+              role: 'user',
+              content: [
+                {
+                  type: 'input_audio',
+                  input_audio: {
+                    data: `data:${mimeType};base64,${effectiveOptions.data}`,
+                  },
+                },
+              ],
+            },
+          ],
+          stream: false,
+          asr_options: {
+            ...(effectiveOptions.language && effectiveOptions.language !== 'auto'
+              ? { language: effectiveOptions.language.split('-')[0] }
+              : {}),
+            enable_itn: true,
+          },
+        }),
+        signal: AbortSignal.timeout(20_000),
+      });
+
+      if (res.ok) {
+        const data = (await res.json()) as any;
+        const content = data?.choices?.[0]?.message?.content;
+        const raw = typeof content === 'string' ? content : '';
+        const text = sanitizeTranscription(raw);
+        if (text && onProgress) {
+          onProgress(text, text);
+        }
+        return { ok: true, text, engine: 'cloud' };
+      }
+      const errorText = await res.text();
+      cloudError = `DashScope Qwen ASR error (${res.status}): ${errorText.slice(0, 180)}`;
+    } catch (err: any) {
+      cloudError = err?.message || 'Failed to call DashScope Qwen ASR service';
     }
   }
 

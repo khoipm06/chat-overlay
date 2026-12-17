@@ -25,23 +25,24 @@ import {
   pickDesktopActionsFromText,
   pickMarkupAnnotationsFromText,
 } from './acp-parser';
-import { loadCachedCatalog, resolveHarnessLaunch, saveCachedCatalog } from './settings';
+import { loadCachedCatalog, normalizeWorkspacePath, resolveExecutable, resolveHarnessLaunch, saveCachedCatalog } from './settings';
 
 interface PendingRpc {
   resolve: (value: unknown) => void;
   reject: (err: Error) => void;
 }
 
+class TurnCancelledError extends Error {
+  constructor() {
+    super('Turn cancelled');
+    this.name = 'TurnCancelledError';
+  }
+}
+
 interface ToolTracker {
   name: string;
   startedAt: number;
 }
-
-const SCREEN_MARKUP_HINT =
-  '\n\n[Screen context attached. To highlight steps or targets on the user\'s screen, emit inline tags like [[markup: box x=12 y=30 w=25 h=10 step=1 pulse=true label="Retry button"]] or [[markup: arrow x1=50 y1=50 x2=25 y2=30 step=2 label="Click here"]]. Coordinates are percentages of the screen (0-100), origin top-left.]';
-
-const DESKTOP_CONTROL_HINT =
-  '\n\n[Desktop Quick Actions & UI Control are available (user-confirmed). Only when the user asks to perform an OS setting or UI interaction, emit inline tags: [[desktop: os action=theme_dark|theme_light|snap_left|snap_right|snap_maximize|volume_mute|dnd_on|dnd_off|list_windows|list_apps|active_window|screenshot]], [[desktop: os action=volume_set value=50]], [[desktop: os action=open_app target="konsole"]], [[desktop: click x=45 y=20 label="Save"]], [[desktop: double_click x=45 y=20]], [[desktop: right_click x=45 y=20]], [[desktop: scroll x=50 y=50 delta=-3]], [[desktop: type text="hello"]], or [[desktop: key combo="ctrl+s"]]. Pointer x/y are 0-100 screen percentages.]';
 
 function toEnvArray(env: unknown): Array<{ name: string; value: string }> {
   if (!env || typeof env !== 'object') return [];
@@ -62,9 +63,6 @@ function toEnvArray(env: unknown): Array<{ name: string; value: string }> {
   }));
 }
 
-const MCP_DESKTOP_HINT =
-  '\n\n[Computer Use MCP tools (`desktop_screenshot`, `desktop_list_windows`, `desktop_window_control`, `desktop_mouse`, `desktop_keyboard`, `desktop_clipboard`, `desktop_system`, `desktop_wait`) are enabled. Call `desktop_screenshot` or `desktop_list_windows` to inspect UI before clicking, and use normalized 0-1000 coordinates in `desktop_mouse`.]';
-
 export function resolveComputerUseMcpPath(candidatesOverride?: string[]): string | null {
   const candidates = candidatesOverride || [
     path.join(__dirname, 'mcp-computer-use.js'),
@@ -73,7 +71,7 @@ export function resolveComputerUseMcpPath(candidatesOverride?: string[]): string
     path.resolve(process.cwd(), 'app/dist/main/mcp-computer-use.js'),
   ];
   for (const candidate of candidates) {
-    // Check unpacked asar location first so ELECTRON_RUN_AS_NODE can execute outside app.asar
+    // Check unpacked asar location first so a standalone Node runtime can execute outside app.asar
     if (candidate.includes('app.asar') && !candidate.includes('app.asar.unpacked')) {
       const unpacked = candidate.replace('app.asar', 'app.asar.unpacked');
       if (fsSync.existsSync(unpacked)) return unpacked;
@@ -85,7 +83,7 @@ export function resolveComputerUseMcpPath(candidatesOverride?: string[]): string
 
 export async function loadMcpServersForSession(
   workspaceDir: string,
-  settings?: Pick<AppSettings, 'desktopControlMode'>,
+  settings?: Pick<AppSettings, 'desktopControlMode' | 'mcpComputerUseEnabled'>,
   bridge?: { url: string; token: string } | null,
 ): Promise<Array<Record<string, unknown>>> {
   const servers: Array<Record<string, unknown>> = [];
@@ -124,59 +122,29 @@ export async function loadMcpServersForSession(
       }
     }
   } catch {
-    // ignore
+    // ignore missing or unreadable workspace .mcp.json
   }
 
-  if (servers.length === 0) {
-    try {
-      const opencodeCfg = path.join(
-        process.env.XDG_CONFIG_HOME || path.join(os.homedir(), '.config'),
-        'opencode',
-        'opencode.json',
-      );
-      const raw = await fs.readFile(opencodeCfg, 'utf8');
-      const parsed = JSON.parse(raw);
-      const mcpObj = parsed?.mcp?.servers || parsed?.mcpServers;
-      if (mcpObj && typeof mcpObj === 'object') {
-        for (const [name, cfg] of Object.entries(mcpObj)) {
-          if (!cfg || typeof cfg !== 'object') continue;
-          const c = cfg as Record<string, unknown>;
-          if (typeof c.url === 'string') {
-            servers.push({
-              name,
-              type: 'http',
-              url: c.url,
-              headers: toEnvArray(c.headers),
-            });
-          } else if (Array.isArray(c.command) && c.command.length > 0) {
-            servers.push({
-              name,
-              command: String(c.command[0]),
-              args: c.command.slice(1).map(String),
-              env: toEnvArray(c.env || c.environment),
-            });
-          } else if (typeof c.command === 'string') {
-            const args = Array.isArray(c.args) ? c.args.map(String) : [];
-            servers.push({
-              name,
-              command: c.command,
-              args,
-              env: toEnvArray(c.env || c.environment),
-            });
-          }
-        }
-      }
-    } catch {
-      // ignore
-    }
-  }
-  if (settings && settings.desktopControlMode !== 'off' && !servers.some((s) => s.name === 'computer-use')) {
+  const cuEnabled = Boolean(settings?.mcpComputerUseEnabled) && settings?.desktopControlMode !== 'off';
+  if (cuEnabled && !servers.some((s) => s.name === 'computer-use')) {
     const mcpPath = resolveComputerUseMcpPath();
     if (mcpPath) {
-      const envEntries: Array<{ name: string; value: string }> = [
-        { name: 'ELECTRON_RUN_AS_NODE', value: '1' },
-      ];
-      for (const k of ['DISPLAY', 'WAYLAND_DISPLAY', 'DBUS_SESSION_BUS_ADDRESS', 'XDG_RUNTIME_DIR', 'YDOTOOL_SOCKET']) {
+      const systemNode = resolveExecutable('node');
+      const useSystemNode = Boolean(systemNode && fsSync.existsSync(systemNode));
+      const envEntries: Array<{ name: string; value: string }> = [];
+      if (!useSystemNode) {
+        envEntries.push({ name: 'ELECTRON_RUN_AS_NODE', value: '1' });
+      }
+      for (const k of [
+        'DISPLAY',
+        'WAYLAND_DISPLAY',
+        'DBUS_SESSION_BUS_ADDRESS',
+        'XDG_RUNTIME_DIR',
+        'XDG_CURRENT_DESKTOP',
+        'HYPRLAND_INSTANCE_SIGNATURE',
+        'SWAYSOCK',
+        'YDOTOOL_SOCKET',
+      ]) {
         if (process.env[k]) envEntries.push({ name: k, value: process.env[k]! });
       }
       if (bridge?.url && bridge?.token) {
@@ -185,7 +153,7 @@ export async function loadMcpServersForSession(
       }
       servers.push({
         name: 'computer-use',
-        command: process.execPath,
+        command: useSystemNode ? systemNode : process.execPath,
         args: [mcpPath],
         env: envEntries,
       });
@@ -229,15 +197,19 @@ export class AcpAgentController {
 
   private currentHarness: HarnessKind;
   private currentWorkspace: string;
+  private rawWorkspace: string;
   private permissionPolicy: PermissionPolicy;
   private desktopControlMode: DesktopControlMode;
   private autoApproveDesktopActions: boolean;
+  private mcpComputerUseEnabled: boolean;
   private sessionAllowedTools = new Set<string>();
   private catalog: SessionCatalog;
   private disposed = false;
 
   private turnActive = false;
   private turnStartedAt = 0;
+  private activePromptRpcId: string | null = null;
+  private cancelWatchdog: NodeJS.Timeout | null = null;
   private assistantTextBuffer = '';
 
   private onEvent: (ev: StreamEvent) => void;
@@ -251,11 +223,13 @@ export class AcpAgentController {
     getComputerUseBridge?: () => { url: string; token: string } | null,
   ) {
     this.currentHarness = settings.harness;
-    this.currentWorkspace = settings.workspaceDir;
+    this.rawWorkspace = (settings.workspaceDir || '').trim();
+    this.currentWorkspace = normalizeWorkspacePath(settings.workspaceDir);
     this.permissionPolicy =
       settings.permissionPolicy ?? (settings.autoApprovePermissions ? 'yolo' : 'auto_read');
     this.desktopControlMode = settings.desktopControlMode ?? 'confirm';
     this.autoApproveDesktopActions = settings.autoApproveDesktopActions !== false;
+    this.mcpComputerUseEnabled = Boolean(settings.mcpComputerUseEnabled);
     this.onEvent = onEvent;
     this.onMarkupAnnotations = onMarkupAnnotations;
     this.getComputerUseBridge = getComputerUseBridge;
@@ -290,12 +264,15 @@ export class AcpAgentController {
   async warmup(settings: AppSettings): Promise<SessionCatalog> {
     const gen = ++this.warmupSeq;
     this.currentHarness = settings.harness;
-    this.currentWorkspace = settings.workspaceDir;
+    this.rawWorkspace = (settings.workspaceDir || '').trim();
+    this.currentWorkspace = normalizeWorkspacePath(settings.workspaceDir);
     this.permissionPolicy =
       settings.permissionPolicy ?? (settings.autoApprovePermissions ? 'yolo' : 'auto_read');
     this.desktopControlMode = settings.desktopControlMode ?? 'confirm';
     this.autoApproveDesktopActions = settings.autoApproveDesktopActions !== false;
+    this.mcpComputerUseEnabled = Boolean(settings.mcpComputerUseEnabled);
     this.turnActive = false;
+    this.clearCancelWatchdog();
     await this.shutdownProcess();
     if (gen !== this.warmupSeq) {
       return this.catalog;
@@ -707,9 +684,51 @@ export class AcpAgentController {
     this.permissionPolicy = policy;
   }
 
-  setDesktopSettings(mode: DesktopControlMode, autoApprove: boolean): void {
+  setDesktopSettings(mode: DesktopControlMode, autoApprove: boolean, mcpEnabled?: boolean): void {
     this.desktopControlMode = mode;
     this.autoApproveDesktopActions = autoApprove;
+    if (mcpEnabled !== undefined) {
+      this.mcpComputerUseEnabled = mcpEnabled;
+    }
+  }
+
+  async setMcpComputerUseEnabled(enabled: boolean): Promise<SessionCatalog> {
+    this.mcpComputerUseEnabled = enabled;
+    return this.detachActiveSession();
+  }
+
+  async setWorkspaceDir(workspaceDir: string, settings?: AppSettings): Promise<SessionCatalog> {
+    this.rawWorkspace = (workspaceDir || '').trim();
+    this.currentWorkspace = normalizeWorkspacePath(workspaceDir);
+    await this.detachActiveSession();
+    if (settings) {
+      return this.warmup({ ...settings, workspaceDir: this.currentWorkspace });
+    }
+    return this.catalog;
+  }
+
+  private clearCancelWatchdog(): void {
+    if (this.cancelWatchdog) {
+      clearTimeout(this.cancelWatchdog);
+      this.cancelWatchdog = null;
+    }
+    this.activePromptRpcId = null;
+  }
+
+  private sendTrackedPromptRpc(
+    sessionId: string,
+    blocks: Array<Record<string, unknown>>,
+  ): Promise<unknown> {
+    const { idKey, promise } = this.sendRpcWithId('session/prompt', {
+      sessionId,
+      prompt: blocks,
+    });
+    this.activePromptRpcId = idKey;
+    return promise.finally(() => {
+      if (this.activePromptRpcId === idKey) {
+        this.clearCancelWatchdog();
+      }
+    });
   }
 
   clearSessionAllowedTools(): void {
@@ -735,7 +754,7 @@ export class AcpAgentController {
       return;
     }
 
-    const blocks = await this.buildPromptBlocks(promptText, attachments, settings);
+    const blocks = await this.buildPromptBlocks(promptText, attachments);
     this.turnActive = true;
     this.turnStartedAt = Date.now();
     this.assistantTextBuffer = '';
@@ -745,11 +764,14 @@ export class AcpAgentController {
     try {
       let res: Record<string, unknown> | null = null;
       try {
-        res = (await this.sendRpc('session/prompt', {
-          sessionId: this.catalog.sessionId,
-          prompt: blocks,
-        })) as Record<string, unknown> | null;
+        res = (await this.sendTrackedPromptRpc(
+          this.catalog.sessionId,
+          blocks,
+        )) as Record<string, unknown> | null;
       } catch (promptErr) {
+        if (promptErr instanceof TurnCancelledError) {
+          throw promptErr;
+        }
         if (isSessionNotFoundError(promptErr)) {
           console.warn('[acp-client] Session not found error encountered during prompt. Auto-recovering fresh session...', promptErr);
           this.emitStatus('warming', 'Session expired, re-initializing fresh session...');
@@ -759,10 +781,10 @@ export class AcpAgentController {
             throw new Error(`Failed to recover ACP session after session loss: ${promptErr instanceof Error ? promptErr.message : String(promptErr)}`);
           }
           this.emitStatus('thinking', 'Thinking...');
-          res = (await this.sendRpc('session/prompt', {
-            sessionId: this.catalog.sessionId,
-            prompt: blocks,
-          })) as Record<string, unknown> | null;
+          res = (await this.sendTrackedPromptRpc(
+            this.catalog.sessionId,
+            blocks,
+          )) as Record<string, unknown> | null;
         } else {
           throw promptErr;
         }
@@ -803,6 +825,12 @@ export class AcpAgentController {
       this.onEvent({ type: 'done', stopReason });
     } catch (err) {
       this.turnActive = false;
+      this.clearCancelWatchdog();
+      if (err instanceof TurnCancelledError) {
+        this.emitStatus('idle', 'Cancelled');
+        this.onEvent({ type: 'done', stopReason: 'cancelled' });
+        return;
+      }
       const msg = err instanceof Error ? err.message : String(err);
       this.emitStatus('idle', 'Ready');
       this.onEvent({ type: 'error', message: msg });
@@ -815,14 +843,36 @@ export class AcpAgentController {
       this.respondPermission(reqId, null);
     }
     this.pendingPermissions.clear();
-    if (!this.catalog.sessionId) return;
-    try {
-      this.writeNotification('session/cancel', {
-        sessionId: this.catalog.sessionId,
-      });
+    for (const [reqId] of [...this.pendingElicitations]) {
+      this.respondElicitation(reqId, 'cancel');
+    }
+    this.pendingElicitations.clear();
+
+    const activeId = this.activePromptRpcId;
+    if (this.catalog.sessionId) {
+      try {
+        this.writeNotification('session/cancel', {
+          sessionId: this.catalog.sessionId,
+        });
+      } catch {
+        // Ignore write failures during cancel
+      }
+    }
+
+    if (activeId && this.pendingRpc.has(activeId)) {
+      if (this.cancelWatchdog) clearTimeout(this.cancelWatchdog);
+      this.cancelWatchdog = setTimeout(() => {
+        const waiter = this.pendingRpc.get(activeId);
+        if (waiter) {
+          this.pendingRpc.delete(activeId);
+          waiter.reject(new TurnCancelledError());
+        }
+        this.clearCancelWatchdog();
+      }, 2000);
+    } else if (this.turnActive) {
+      this.turnActive = false;
       this.emitStatus('idle', 'Cancelled');
-    } catch {
-      // Ignore write failures during cancel
+      this.onEvent({ type: 'done', stopReason: 'cancelled' });
     }
   }
 
@@ -861,30 +911,59 @@ export class AcpAgentController {
     }
   }
 
-  async listRemoteSessions(): Promise<Array<{ id: string; title: string; updatedAt: number }>> {
-    if (!this.proc) return [];
+  async listRemoteSessions(): Promise<{
+    supported: boolean;
+    sessions: Array<{ id: string; title: string; updatedAt: number }>;
+  }> {
+    if (!this.proc) return { supported: false, sessions: [] };
+    const parseSessions = (res: Record<string, unknown> | null | undefined) => {
+      if (!Array.isArray(res?.sessions)) return [] as Array<{ id: string; title: string; updatedAt: number }>;
+      return res.sessions
+        .map((s: Record<string, unknown>) => ({
+          id: String(s.sessionId ?? s.id ?? ''),
+          title: String(s.title ?? 'Session'),
+          updatedAt:
+            typeof s.updatedAt === 'string'
+              ? new Date(s.updatedAt).getTime()
+              : typeof s.updatedAt === 'number'
+                ? s.updatedAt
+                : Date.now(),
+        }))
+        .filter((s) => s.id);
+    };
     try {
-      const res = (await this.sendRpc('session/list', {
-        cwd: this.currentWorkspace,
-      }, 5000)) as Record<string, unknown>;
-      if (Array.isArray(res?.sessions)) {
-        return res.sessions
-          .map((s: Record<string, unknown>) => ({
-            id: String(s.sessionId ?? s.id ?? ''),
-            title: String(s.title ?? 'Session'),
-            updatedAt:
-              typeof s.updatedAt === 'string'
-                ? new Date(s.updatedAt).getTime()
-                : typeof s.updatedAt === 'number'
-                  ? s.updatedAt
-                  : Date.now(),
-          }))
-          .filter((s) => s.id);
+      const merged = new Map<string, { id: string; title: string; updatedAt: number }>();
+      const primaryRes = (await this.sendRpc(
+        'session/list',
+        { cwd: this.currentWorkspace },
+        5000,
+      )) as Record<string, unknown>;
+      for (const item of parseSessions(primaryRes)) {
+        merged.set(item.id, item);
       }
+      // Also query pre-symlink raw workspace path when it differs from canonical path
+      if (this.rawWorkspace && this.rawWorkspace !== this.currentWorkspace) {
+        try {
+          const rawRes = (await this.sendRpc(
+            'session/list',
+            { cwd: this.rawWorkspace },
+            5000,
+          )) as Record<string, unknown>;
+          for (const item of parseSessions(rawRes)) {
+            const prev = merged.get(item.id);
+            if (!prev || item.updatedAt > prev.updatedAt) {
+              merged.set(item.id, item);
+            }
+          }
+        } catch {
+          // Ignore secondary raw-cwd query failures
+        }
+      }
+      return { supported: true, sessions: Array.from(merged.values()) };
     } catch {
-      // Harness does not support session/list
+      // Harness does not support session/list or failed RPC
+      return { supported: false, sessions: [] };
     }
-    return [];
   }
 
   async loadRemoteSession(
@@ -899,7 +978,10 @@ export class AcpAgentController {
       this.catalog.sessionId = sessionId;
       const mcpServers = await loadMcpServersForSession(
         this.currentWorkspace,
-        { desktopControlMode: this.desktopControlMode },
+        {
+          desktopControlMode: this.desktopControlMode,
+          mcpComputerUseEnabled: this.mcpComputerUseEnabled,
+        },
         this.getComputerUseBridge?.(),
       );
       await this.sendRpc(
@@ -931,34 +1013,32 @@ export class AcpAgentController {
     }
     if (!this.proc) return false;
     try {
-      await this.sendRpc('session/delete', { sessionId, cwd: this.currentWorkspace }, 3000);
+      // Official ACP spec schema for session/delete requires only { sessionId }
+      await this.sendRpc('session/delete', { sessionId }, 3000);
       return true;
     } catch {
       try {
-        await this.sendRpc('session/delete', { sessionId }, 3000);
+        await this.sendRpc('session/delete', { sessionId, cwd: this.currentWorkspace }, 3000);
         return true;
       } catch {
-        try {
-          await this.sendRpc('session/remove', { sessionId, cwd: this.currentWorkspace }, 3000);
-          return true;
-        } catch {
-          return false;
-        }
+        return false;
       }
     }
   }
 
   async renameRemoteSession(sessionId: string, title: string): Promise<boolean> {
     if (!this.proc) return false;
-    for (const method of ['session/set_title', 'session/rename']) {
+    try {
+      await this.sendRpc('session/set_title', { sessionId, title }, 3000);
+      return true;
+    } catch {
       try {
-        await this.sendRpc(method, { sessionId, title, cwd: this.currentWorkspace }, 3000);
+        await this.sendRpc('session/rename', { sessionId, title, cwd: this.currentWorkspace }, 3000);
         return true;
       } catch {
-        // try next method or fall back to local title override
+        return false;
       }
     }
-    return false;
   }
 
   async shutdownProcess(): Promise<void> {
@@ -1008,7 +1088,6 @@ export class AcpAgentController {
   private async buildPromptBlocks(
     promptText: string,
     attachments: ChatAttachment[],
-    settings: AppSettings,
   ): Promise<Array<Record<string, unknown>>> {
     const blocks: Array<Record<string, unknown>> = [];
     let hasImage = false;
@@ -1052,14 +1131,9 @@ export class AcpAgentController {
       }
     }
 
-    let finalText = promptText;
-    if (hasImage) {
-      finalText = finalText.replace(/@screen\b/g, '[attached screenshot]');
-      finalText += SCREEN_MARKUP_HINT;
-    }
-    if (settings.desktopControlMode !== 'off') {
-      finalText += resolveComputerUseMcpPath() ? MCP_DESKTOP_HINT : DESKTOP_CONTROL_HINT;
-    }
+    const finalText = hasImage
+      ? promptText.replace(/@screen\b/g, '[attached screenshot]')
+      : promptText;
     blocks.push({ type: 'text', text: finalText });
     return blocks;
   }
@@ -1133,20 +1207,23 @@ export class AcpAgentController {
     });
   }
 
-  private sendRpc(
+  private sendRpcWithId(
     method: string,
     params: Record<string, unknown>,
     timeoutMs?: number,
-  ): Promise<unknown> {
+  ): { idKey: string; promise: Promise<unknown> } {
     const proc = this.proc;
     if (!proc || !proc.stdin.writable) {
-      return Promise.reject(new Error('ACP process is not running'));
+      return {
+        idKey: '',
+        promise: Promise.reject(new Error('ACP process is not running')),
+      };
     }
     const id = this.rpcSeq++;
     const key = String(id);
     const payload = JSON.stringify({ jsonrpc: '2.0', id, method, params });
 
-    return new Promise((resolve, reject) => {
+    const promise = new Promise((resolve, reject) => {
       let timer: NodeJS.Timeout | undefined;
       if (timeoutMs) {
         timer = setTimeout(() => {
@@ -1175,6 +1252,16 @@ export class AcpAgentController {
         }
       });
     });
+
+    return { idKey: key, promise };
+  }
+
+  private sendRpc(
+    method: string,
+    params: Record<string, unknown>,
+    timeoutMs?: number,
+  ): Promise<unknown> {
+    return this.sendRpcWithId(method, params, timeoutMs).promise;
   }
 
   private safeWriteLine(line: string): void {

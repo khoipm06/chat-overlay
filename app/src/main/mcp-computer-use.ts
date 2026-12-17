@@ -1,6 +1,7 @@
 import { execFile, spawn } from 'node:child_process';
 import fsSync from 'node:fs';
 import fs from 'node:fs/promises';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline';
@@ -179,7 +180,81 @@ function defaultYdotoolSocketPath(): string {
   return process.env.YDOTOOL_SOCKET || `/run/user/${uid}/.ydotool_socket`;
 }
 
+export function hasActiveUnixDgramInProc(procUnixContent: string, targetPaths: Iterable<string>): boolean {
+  const targets = new Set(Array.from(targetPaths).filter(Boolean));
+  if (!targets.size || !procUnixContent) return false;
+  for (const line of procUnixContent.split('\n')) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith('Num ')) continue;
+    const cols = trimmed.split(/\s+/);
+    // Columns: Num RefCount Protocol Flags Type St Inode [Path...]
+    // Type 0002 = SOCK_DGRAM (used by ydotoold), 0005 = SOCK_SEQPACKET
+    if (cols.length < 8) continue;
+    const sockType = cols[4];
+    if (sockType !== '0002' && sockType !== '0005') continue;
+    const boundPath = cols.slice(7).join(' ');
+    if (targets.has(boundPath)) return true;
+  }
+  return false;
+}
+
+export function isUnixSocketAlive(sockPath: string, timeoutMs = 250): Promise<boolean> {
+  return new Promise((resolve) => {
+    if (!sockPath) {
+      resolve(false);
+      return;
+    }
+    let st: fsSync.Stats;
+    try {
+      st = fsSync.lstatSync(sockPath);
+    } catch {
+      resolve(false);
+      return;
+    }
+    if (!st.isSocket()) {
+      resolve(false);
+      return;
+    }
+
+    const candidates = [sockPath];
+    try {
+      const rp = fsSync.realpathSync(sockPath);
+      if (rp && rp !== sockPath) candidates.push(rp);
+    } catch {}
+
+    // ydotoold binds an AF_UNIX SOCK_DGRAM socket (connect via SOCK_STREAM returns ECONNREFUSED);
+    // verify active bound dgram/seqpacket sockets from /proc/net/unix before probing stream connect.
+    if (process.platform === 'linux') {
+      try {
+        const procUnix = fsSync.readFileSync('/proc/net/unix', 'utf8');
+        if (hasActiveUnixDgramInProc(procUnix, candidates)) {
+          resolve(true);
+          return;
+        }
+      } catch {}
+    }
+
+    const client = net.createConnection({ path: sockPath });
+    let settled = false;
+    const finish = (ok: boolean) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try {
+        client.destroy();
+      } catch {}
+      resolve(ok);
+    };
+    const timer = setTimeout(() => finish(false), timeoutMs);
+    client.once('connect', () => finish(true));
+    client.once('error', () => finish(false));
+  });
+}
+
+let lastYdotoolErrorReason = '';
+
 export async function ensureYdotoolSocket(): Promise<string | null> {
+  lastYdotoolErrorReason = '';
   const uid = process.getuid ? process.getuid() : 1000;
   const candidates = [
     process.env.YDOTOOL_SOCKET,
@@ -188,19 +263,28 @@ export async function ensureYdotoolSocket(): Promise<string | null> {
   ].filter(Boolean) as string[];
 
   for (const sock of candidates) {
-    if (fsSync.existsSync(sock)) return sock;
+    if (await isUnixSocketAlive(sock)) return sock;
   }
 
-  if (!(await commandExists('ydotoold'))) return null;
+  if (!(await commandExists('ydotoold'))) {
+    lastYdotoolErrorReason = 'ydotoold daemon is not installed.';
+    return null;
+  }
   try {
     fsSync.accessSync('/dev/uinput', fsSync.constants.W_OK);
   } catch {
+    lastYdotoolErrorReason =
+      'No write access to /dev/uinput. Add your user to the "input" group (sudo usermod -aG input $USER) or add a udev rule, then log out/in.';
     return null;
   }
 
   const targetSock = defaultYdotoolSocketPath();
   try {
     await fs.mkdir(path.dirname(targetSock), { recursive: true });
+    // Remove stale dead socket file before starting ydotoold so bind() succeeds
+    if (fsSync.existsSync(targetSock)) {
+      fsSync.rmSync(targetSock, { force: true });
+    }
     const child = spawn('ydotoold', ['--socket-path', targetSock], {
       detached: true,
       stdio: 'ignore',
@@ -208,20 +292,22 @@ export async function ensureYdotoolSocket(): Promise<string | null> {
     child.unref();
     for (let i = 0; i < 15; i++) {
       await new Promise((r) => setTimeout(r, 100));
-      if (fsSync.existsSync(targetSock)) {
+      if (await isUnixSocketAlive(targetSock)) {
         return targetSock;
       }
     }
-  } catch {
+    lastYdotoolErrorReason = `ydotoold failed to open listening socket at ${targetSock}.`;
+  } catch (err) {
+    lastYdotoolErrorReason = err instanceof Error ? err.message : String(err);
     return null;
   }
-  return fsSync.existsSync(targetSock) ? targetSock : null;
+  return (await isUnixSocketAlive(targetSock)) ? targetSock : null;
 }
 
 async function runYdotool(args: string[], timeout = 4000): Promise<void> {
   const sock = await ensureYdotoolSocket();
   if (!sock) {
-    throw new Error('ydotool daemon unavailable.');
+    throw new Error(lastYdotoolErrorReason || 'ydotool daemon unavailable.');
   }
   await execFileAsync('ydotool', args, {
     timeout,
@@ -257,35 +343,102 @@ async function runPowerShell(script: string, timeout = 8000): Promise<string> {
   return stdout;
 }
 
+let cachedScreenSize: { width: number; height: number; fetchedAt: number } | null = null;
+
+function preferKdeKwin(): boolean {
+  if (process.env.HYPRLAND_INSTANCE_SIGNATURE || process.env.SWAYSOCK) return false;
+  const desk = (process.env.XDG_CURRENT_DESKTOP || process.env.DESKTOP_SESSION || '').toLowerCase();
+  if (!desk) return Boolean(process.env.WAYLAND_DISPLAY);
+  return desk.includes('kde') || desk.includes('plasma');
+}
+
+export function parseKscreenVirtualSize(output: string): { width: number; height: number } | null {
+  if (!output) return null;
+  const clean = output.replace(/\x1b\[[0-9;]*m/g, '');
+  const sections = clean.split(/(?=^Output:\s)/m).filter((s) => s.trim());
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  for (const sec of sections) {
+    if (/^\s*disabled\s*$/m.test(sec)) continue;
+    const geo = sec.match(/Geometry:\s*(-?\d+),(-?\d+)\s+(\d+)x(\d+)/i);
+    if (!geo) continue;
+    const gx = Number(geo[1]);
+    const gy = Number(geo[2]);
+    const gw = Number(geo[3]);
+    const gh = Number(geo[4]);
+    if (gw <= 0 || gh <= 0) continue;
+    minX = Math.min(minX, gx);
+    minY = Math.min(minY, gy);
+    maxX = Math.max(maxX, gx + gw);
+    maxY = Math.max(maxY, gy + gh);
+  }
+  if (Number.isFinite(minX) && maxX > minX && maxY > minY) {
+    return { width: maxX - minX, height: maxY - minY };
+  }
+  return null;
+}
+
 async function getLogicalScreenSize(): Promise<{ width: number; height: number }> {
-  const bridgeInfo = await callBridge<{ width?: number; height?: number }>('GET', '/screen-info');
+  if (cachedScreenSize && Date.now() - cachedScreenSize.fetchedAt < 5000) {
+    return { width: cachedScreenSize.width, height: cachedScreenSize.height };
+  }
+  const cacheAndReturn = (w: number, h: number) => {
+    cachedScreenSize = { width: w, height: h, fetchedAt: Date.now() };
+    return { width: w, height: h };
+  };
+
+  const bridgeInfo = await callBridge<{ width?: number; height?: number }>('GET', '/screen-info', undefined, 1500);
   if (bridgeInfo && typeof bridgeInfo.width === 'number' && typeof bridgeInfo.height === 'number') {
-    return { width: bridgeInfo.width, height: bridgeInfo.height };
+    return cacheAndReturn(bridgeInfo.width, bridgeInfo.height);
   }
 
   if (process.platform === 'linux') {
+    if (preferKdeKwin()) {
+      try {
+        const { stdout } = await execFileAsync('kscreen-doctor', ['-o'], { timeout: 1500 });
+        const virt = parseKscreenVirtualSize(stdout);
+        if (virt) {
+          return cacheAndReturn(virt.width, virt.height);
+        }
+      } catch {}
+    }
+    if (process.env.HYPRLAND_INSTANCE_SIGNATURE) {
+      try {
+        const { stdout } = await execFileAsync('hyprctl', ['monitors', '-j'], { timeout: 1500 });
+        const mons = JSON.parse(stdout) as Array<{
+          x?: number;
+          y?: number;
+          width?: number;
+          height?: number;
+          scale?: number;
+          disabled?: boolean;
+        }>;
+        let minX = Infinity;
+        let minY = Infinity;
+        let maxX = -Infinity;
+        let maxY = -Infinity;
+        for (const m of mons) {
+          if (m?.disabled || !m?.width || !m?.height) continue;
+          const s = m.scale || 1;
+          const mx = typeof m.x === 'number' ? m.x : 0;
+          const my = typeof m.y === 'number' ? m.y : 0;
+          minX = Math.min(minX, mx);
+          minY = Math.min(minY, my);
+          maxX = Math.max(maxX, mx + Math.round(m.width / s));
+          maxY = Math.max(maxY, my + Math.round(m.height / s));
+        }
+        if (Number.isFinite(minX) && maxX > minX && maxY > minY) {
+          return cacheAndReturn(maxX - minX, maxY - minY);
+        }
+      } catch {}
+    }
     try {
-      const { stdout } = await execFileAsync('kscreen-doctor', ['-o'], { timeout: 2000 });
-      const clean = stdout.replace(/\x1b\[[0-9;]*m/g, '');
-      const geoMatch = clean.match(/Geometry:\s*\d+,\d+\s+(\d+)x(\d+)/i);
-      if (geoMatch) {
-        return { width: Number(geoMatch[1]), height: Number(geoMatch[2]) };
-      }
-    } catch {}
-    try {
-      const { stdout } = await execFileAsync('hyprctl', ['monitors', '-j'], { timeout: 2000 });
-      const mons = JSON.parse(stdout) as Array<{ width?: number; height?: number; scale?: number; focused?: boolean }>;
-      const m = mons.find((x) => x.focused) || mons[0];
-      if (m?.width && m?.height) {
-        const s = m.scale || 1;
-        return { width: Math.round(m.width / s), height: Math.round(m.height / s) };
-      }
-    } catch {}
-    try {
-      const { stdout } = await execFileAsync('xrandr', ['--current'], { timeout: 2000 });
+      const { stdout } = await execFileAsync('xrandr', ['--current'], { timeout: 1500 });
       const curMatch = stdout.match(/current\s+(\d+)\s+x\s+(\d+)/i);
       if (curMatch) {
-        return { width: Number(curMatch[1]), height: Number(curMatch[2]) };
+        return cacheAndReturn(Number(curMatch[1]), Number(curMatch[2]));
       }
     } catch {}
   } else if (process.platform === 'darwin') {
@@ -297,7 +450,7 @@ async function getLogicalScreenSize(): Promise<{ width: number; height: number }
       );
       const parts = stdout.trim().split(',').map((s) => Number(s.trim()));
       if (parts.length === 4 && Number.isFinite(parts[2]) && Number.isFinite(parts[3])) {
-        return { width: parts[2], height: parts[3] };
+        return cacheAndReturn(parts[2], parts[3]);
       }
     } catch {}
   } else if (process.platform === 'win32') {
@@ -307,11 +460,11 @@ async function getLogicalScreenSize(): Promise<{ width: number; height: number }
         3500,
       );
       const m = out.trim().match(/^(\d+)x(\d+)$/);
-      if (m) return { width: Number(m[1]), height: Number(m[2]) };
+      if (m) return cacheAndReturn(Number(m[1]), Number(m[2]));
     } catch {}
   }
 
-  return { width: 1920, height: 1080 };
+  return cacheAndReturn(1920, 1080);
 }
 
 const KWIN_CAPTURE_PY = `
@@ -608,14 +761,14 @@ os.close(fd)
 pname = f"co_lw_{uuid.uuid4().hex[:8]}"
 try:
     res = bus.call_sync("org.kde.KWin", "/Scripting", "org.kde.kwin.Scripting", "loadScript",
-        GLib.Variant("(ss)", (tmp, pname)), GLib.VariantType("(i)"), Gio.DBusCallFlags.NONE, 2000, None)
+        GLib.Variant("(ss)", (tmp, pname)), GLib.VariantType("(i)"), Gio.DBusCallFlags.NONE, 1200, None)
     sid = res.unpack()[0]
     bus.call_sync("org.kde.KWin", f"/Scripting/Script{sid}", "org.kde.kwin.Script", "run",
-        None, None, Gio.DBusCallFlags.NONE, 2000, None)
-    GLib.timeout_add(1500, lambda: loop.quit())
+        None, None, Gio.DBusCallFlags.NONE, 1200, None)
+    GLib.timeout_add(700, lambda: loop.quit())
     loop.run()
     bus.call_sync("org.kde.KWin", "/Scripting", "org.kde.kwin.Scripting", "unloadScript",
-        GLib.Variant("(s)", (pname,)), GLib.VariantType("(b)"), Gio.DBusCallFlags.NONE, 2000, None)
+        GLib.Variant("(s)", (pname,)), GLib.VariantType("(b)"), Gio.DBusCallFlags.NONE, 1200, None)
     print(result_holder[0] if result_holder else "[]")
 finally:
     bus.unregister_object(reg_id)
@@ -625,19 +778,21 @@ finally:
 
 async function handleListWindows() {
   if (process.platform === 'linux') {
-    const py = getSystemPythonWithGi();
-    if (py) {
-      try {
-        const { stdout } = await execFileAsync(py, ['-c', KWIN_LIST_WINDOWS_PY], { timeout: 4000 });
-        const windows = JSON.parse(stdout.trim() || '[]');
-        return {
-          content: [{ type: 'text', text: JSON.stringify({ count: windows.length, windows }, null, 2) }],
-        };
-      } catch {}
+    if (preferKdeKwin()) {
+      const py = getSystemPythonWithGi();
+      if (py) {
+        try {
+          const { stdout } = await execFileAsync(py, ['-c', KWIN_LIST_WINDOWS_PY], { timeout: 2500 });
+          const windows = JSON.parse(stdout.trim() || '[]');
+          return {
+            content: [{ type: 'text', text: JSON.stringify({ count: windows.length, windows }, null, 2) }],
+          };
+        } catch {}
+      }
     }
-    if (await commandExists('hyprctl')) {
+    if (process.env.HYPRLAND_INSTANCE_SIGNATURE && (await commandExists('hyprctl'))) {
       try {
-        const { stdout } = await execFileAsync('hyprctl', ['clients', '-j'], { timeout: 3000 });
+        const { stdout } = await execFileAsync('hyprctl', ['clients', '-j'], { timeout: 2500 });
         const raw = JSON.parse(stdout) as Array<Record<string, any>>;
         const windows = raw.map((c) => ({
           id: String(c.address || ''),
@@ -813,14 +968,14 @@ os.close(fd)
 pname = f"co_cw_{uuid.uuid4().hex[:8]}"
 try:
     res = bus.call_sync("org.kde.KWin", "/Scripting", "org.kde.kwin.Scripting", "loadScript",
-        GLib.Variant("(ss)", (tmp, pname)), GLib.VariantType("(i)"), Gio.DBusCallFlags.NONE, 2000, None)
+        GLib.Variant("(ss)", (tmp, pname)), GLib.VariantType("(i)"), Gio.DBusCallFlags.NONE, 1200, None)
     sid = res.unpack()[0]
     bus.call_sync("org.kde.KWin", f"/Scripting/Script{sid}", "org.kde.kwin.Script", "run",
-        None, None, Gio.DBusCallFlags.NONE, 2000, None)
-    GLib.timeout_add(1500, lambda: loop.quit())
+        None, None, Gio.DBusCallFlags.NONE, 1200, None)
+    GLib.timeout_add(700, lambda: loop.quit())
     loop.run()
     bus.call_sync("org.kde.KWin", "/Scripting", "org.kde.kwin.Scripting", "unloadScript",
-        GLib.Variant("(s)", (pname,)), GLib.VariantType("(b)"), Gio.DBusCallFlags.NONE, 2000, None)
+        GLib.Variant("(s)", (pname,)), GLib.VariantType("(b)"), Gio.DBusCallFlags.NONE, 1200, None)
     print(result_holder[0] if result_holder else json.dumps({"ok": False, "message": "Timeout waiting for KWin script"}))
 finally:
     bus.unregister_object(reg_id)
@@ -836,20 +991,22 @@ async function handleWindowControl(args: Record<string, unknown>) {
   }
 
   if (process.platform === 'linux') {
-    const py = getSystemPythonWithGi();
-    if (py) {
-      try {
-        const { stdout } = await execFileAsync(py, ['-c', KWIN_CONTROL_WINDOW_PY, action, match], {
-          timeout: 4500,
-        });
-        const parsed = JSON.parse(stdout.trim());
-        return {
-          content: [{ type: 'text', text: JSON.stringify(parsed) }],
-          isError: !parsed.ok,
-        };
-      } catch {}
+    if (preferKdeKwin()) {
+      const py = getSystemPythonWithGi();
+      if (py) {
+        try {
+          const { stdout } = await execFileAsync(py, ['-c', KWIN_CONTROL_WINDOW_PY, action, match], {
+            timeout: 2500,
+          });
+          const parsed = JSON.parse(stdout.trim());
+          return {
+            content: [{ type: 'text', text: JSON.stringify(parsed) }],
+            isError: !parsed.ok,
+          };
+        } catch {}
+      }
     }
-    if (await commandExists('hyprctl')) {
+    if (process.env.HYPRLAND_INSTANCE_SIGNATURE && (await commandExists('hyprctl'))) {
       const { stdout } = await execFileAsync('hyprctl', ['clients', '-j'], { timeout: 3000 });
       const clients = JSON.parse(stdout) as Array<{ address?: string; title?: string; class?: string }>;
       const needle = match.toLowerCase();
@@ -1078,7 +1235,7 @@ async function handleMouse(args: Record<string, unknown>) {
       }
     }
 
-    throw new Error('Mouse automation requires ydotool/ydotoold (Wayland) or xdotool (X11).');
+    throw new Error(lastYdotoolErrorReason || 'Mouse automation requires ydotool/ydotoold (Wayland) or xdotool (X11).');
   }
 
   if (process.platform === 'win32') {
@@ -1608,6 +1765,25 @@ async function handleSystem(args: Record<string, unknown>) {
   return { content: [{ type: 'text', text: `Unsupported system action: ${act}` }], isError: true };
 }
 
+async function handleAnnotate(args: Record<string, unknown>) {
+  if (args.clear === true) {
+    const cleared = await callBridge<{ ok?: boolean }>('POST', '/markup/clear', {});
+    if (!cleared?.ok) {
+      return { content: [{ type: 'text', text: 'Screen markup bridge unavailable.' }], isError: true };
+    }
+    return { content: [{ type: 'text', text: 'Cleared screen annotations.' }] };
+  }
+  const annotations = Array.isArray(args.annotations) ? args.annotations : [];
+  if (annotations.length === 0) {
+    return { content: [{ type: 'text', text: 'annotations array or clear=true is required.' }], isError: true };
+  }
+  const res = await callBridge<{ ok?: boolean; count?: number }>('POST', '/markup', { annotations });
+  if (!res?.ok) {
+    return { content: [{ type: 'text', text: 'Screen markup overlay requires the Chat Overlay app bridge.' }], isError: true };
+  }
+  return { content: [{ type: 'text', text: `Displayed ${res.count ?? annotations.length} screen annotation(s).` }] };
+}
+
 export const COMPUTER_USE_TOOLS: McpToolDef[] = [
   {
     name: 'desktop_screenshot',
@@ -1719,6 +1895,39 @@ export const COMPUTER_USE_TOOLS: McpToolDef[] = [
       },
     },
   },
+  {
+    name: 'desktop_annotate',
+    description:
+      'Draw non-intrusive visual highlight boxes or arrows on the user screen (0..100 percentage coordinates, origin top-left), or clear existing highlights.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        clear: { type: 'boolean', description: 'Set true to remove active screen annotations' },
+        annotations: {
+          type: 'array',
+          description: 'Boxes or arrows to draw on screen',
+          items: {
+            type: 'object',
+            required: ['kind'],
+            properties: {
+              kind: { type: 'string', enum: ['box', 'arrow'] },
+              x: { type: 'number' },
+              y: { type: 'number' },
+              w: { type: 'number' },
+              h: { type: 'number' },
+              x1: { type: 'number' },
+              y1: { type: 'number' },
+              x2: { type: 'number' },
+              y2: { type: 'number' },
+              label: { type: 'string' },
+              step: { type: 'number' },
+              pulse: { type: 'boolean' },
+            },
+          },
+        },
+      },
+    },
+  },
 ];
 
 async function executeToolCall(name: string, args: Record<string, unknown>) {
@@ -1742,6 +1951,8 @@ async function executeToolCall(name: string, args: Record<string, unknown>) {
       await new Promise((r) => setTimeout(r, ms));
       return { content: [{ type: 'text', text: `Waited ${ms}ms` }] };
     }
+    case 'desktop_annotate':
+      return handleAnnotate(args);
     default:
       return { content: [{ type: 'text', text: `Unknown tool: ${name}` }], isError: true };
   }

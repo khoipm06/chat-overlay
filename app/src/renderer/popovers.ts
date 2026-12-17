@@ -208,6 +208,60 @@ export class PopoverController {
     document.addEventListener('mousedown', this.outsideHandler, true);
   }
 
+  openCustom(opts: {
+    anchor: HTMLElement;
+    placement: 'above' | 'below';
+    minWidth?: number;
+    headerText?: string;
+    render: (body: HTMLElement, close: () => void) => void;
+  }): void {
+    const wasSameAnchor = this.activeAnchor === opts.anchor;
+    this.close();
+    if (wasSameAnchor) return;
+
+    const pop = document.createElement('div');
+    pop.className = 'popover';
+    pop.style.minWidth = `${opts.minWidth ?? 275}px`;
+
+    const resolvedPlacement = this.resolvePlacement(opts.anchor, opts.placement);
+    pop.classList.toggle('popover-above', resolvedPlacement === 'above');
+
+    if (opts.headerText) {
+      const hdr = document.createElement('div');
+      hdr.style.cssText =
+        'padding:7px 11px 5px;font-size:11.5px;font-weight:600;color:var(--text-strong);border-bottom:1px solid var(--border);display:flex;align-items:center;justify-content:space-between;';
+      hdr.textContent = opts.headerText;
+      pop.appendChild(hdr);
+    }
+
+    const body = document.createElement('div');
+    body.style.cssText = 'padding:8px 10px;overflow-y:auto;';
+    pop.appendChild(body);
+    opts.render(body, () => this.close());
+
+    this.layer.appendChild(pop);
+    this.activePopover = pop;
+    this.activeAnchor = opts.anchor;
+    this.positionPopover(pop, opts.anchor, opts.placement);
+
+    this.keyHandler = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        this.close();
+      }
+    };
+    document.addEventListener('keydown', this.keyHandler, true);
+
+    this.outsideHandler = (e: MouseEvent) => {
+      const target = e.target as Node | null;
+      if (!target) return;
+      if (pop.contains(target) || opts.anchor.contains(target)) return;
+      this.close();
+    };
+    document.addEventListener('mousedown', this.outsideHandler, true);
+  }
+
   openAutocomplete(opts: {
     anchor: HTMLElement;
     items: PopoverEntry[];

@@ -188,18 +188,52 @@ export interface MentionItem {
 }
 
 export type RevertMode = 'workspace_and_chat' | 'chat_only';
+export type VerboseOutputMode = 'all' | 'hide_thinking' | 'answer_only';
 export type PermissionPolicy = 'ask' | 'auto_read' | 'auto_workspace' | 'yolo';
 export type DesktopControlMode = 'off' | 'confirm' | 'preview_auto' | 'auto';
 export type SpeechMode = 'auto' | 'local' | 'cloud';
-export type WhisperModelId = 'large-v3-turbo-q5_0' | 'small-q5_1';
+export type SpeechEngineKind = 'whisper_cpp' | 'sherpa_onnx';
+export type SherpaModelKind =
+  | 'whisper'
+  | 'qwen3_asr'
+  | 'sense_voice'
+  | 'nemo_transducer'
+  | 'funasr_nano'
+  | 'cohere_transcribe';
+export type CloudSpeechProvider = 'gemini' | 'openai' | 'groq' | 'dashscope';
+export type BuiltinSpeechModelId =
+  | 'tiny-q5_1'
+  | 'base-q5_1'
+  | 'small-q5_1'
+  | 'medium-q5_0'
+  | 'large-v3-turbo-q5_0'
+  | 'large-v3-turbo-q8_0'
+  | 'large-v3-q5_0'
+  | 'large-v3'
+  | 'sherpa-whisper-tiny'
+  | 'sherpa-whisper-base'
+  | 'sherpa-whisper-small'
+  | 'sherpa-whisper-turbo'
+  | 'sherpa-whisper-large-v3'
+  | 'sherpa-sense-voice-int8'
+  | 'sherpa-parakeet-tdt-0.6b-v3-int8'
+  | 'sherpa-funasr-nano-int8'
+  | 'sherpa-qwen3-asr-0.6b-int8'
+  | 'sherpa-cohere-transcribe-14-lang-int8'
+  | 'sherpa-qwen3-asr-1.7b-int8';
+export type WhisperModelId = BuiltinSpeechModelId;
 export type SpeechModelSource = 'builtin' | 'custom_url' | 'custom_local';
 export type FollowUpBehavior = 'queue' | 'steer';
 
 export interface WhisperModelSpec {
-  id: WhisperModelId;
+  id: BuiltinSpeechModelId;
+  engine: SpeechEngineKind;
+  sherpaKind?: SherpaModelKind;
+  modelFormat?: 'file' | 'archive' | 'hf_repo' | 'directory';
   fileName: string;
   sizeBytes: number;
   url: string;
+  hfRepo?: string;
   label: string;
   description: string;
   recommended: boolean;
@@ -207,12 +241,16 @@ export interface WhisperModelSpec {
 
 export interface SpeechModelEntry {
   id: string;
+  engine: SpeechEngineKind;
+  sherpaKind?: SherpaModelKind;
+  modelFormat?: 'file' | 'archive' | 'hf_repo' | 'directory';
   label: string;
   description: string;
   fileName: string;
   sizeBytes?: number;
   source: SpeechModelSource;
   url?: string;
+  hfRepo?: string;
   localPath?: string;
   installed: boolean;
   resolvedPath: string | null;
@@ -221,6 +259,8 @@ export interface SpeechModelEntry {
 }
 
 export interface CustomSpeechModelInput {
+  engine?: SpeechEngineKind;
+  sherpaKind?: SherpaModelKind;
   label: string;
   description?: string;
   source: 'custom_url' | 'custom_local';
@@ -228,23 +268,42 @@ export interface CustomSpeechModelInput {
   localPath?: string;
 }
 
+export interface SpeechRuntimeInfo {
+  installed: boolean;
+  path: string | null;
+}
+
 export interface SpeechStatus {
   hasCloudKey: boolean;
   cloudProviders: {
     gemini: boolean;
     openai: boolean;
+    groq: boolean;
+    dashscope: boolean;
   };
   hasLocalEngine: boolean;
   hasCustomLocalBackend: boolean;
   hasLocalModel: boolean;
   managedRuntimeInstalled: boolean;
   managedRuntimePath: string | null;
+  runtimes: {
+    whisperCpp: SpeechRuntimeInfo;
+    sherpaOnnx: SpeechRuntimeInfo;
+  };
   installedModels: string[];
   activeModelId: string | null;
   activeModelPath: string | null;
+  activeEngine: SpeechEngineKind | null;
   engineBinary: string | null;
   catalog: WhisperModelSpec[];
   models: SpeechModelEntry[];
+}
+
+export interface McpToolHealthItem {
+  tool: string;
+  ok: boolean;
+  latencyMs: number;
+  detail: string;
 }
 
 export interface SpeechInstallProgress {
@@ -380,6 +439,8 @@ export interface AppSettings {
   harnessEfforts: Partial<Record<HarnessKind, string>>;
   harnessModes: Partial<Record<HarnessKind, string>>;
   revertMode: RevertMode;
+  verboseOutput: VerboseOutputMode;
+  mcpComputerUseEnabled: boolean;
   permissionPolicy: PermissionPolicy;
   desktopControlMode: DesktopControlMode;
   autoApprovePermissions: boolean;
@@ -485,6 +546,7 @@ export interface SavedSession {
   workspaceDir: string;
   updatedAt: number;
   turns: StoredTurn[];
+  turnCount?: number;
   isRemote?: boolean;
 }
 

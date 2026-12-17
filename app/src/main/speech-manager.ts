@@ -6,6 +6,8 @@ import path from 'node:path';
 import type {
   AppSettings,
   CustomSpeechModelInput,
+  SherpaModelKind,
+  SpeechEngineKind,
   SpeechInstallProgress,
   SpeechModelEntry,
   SpeechStatus,
@@ -14,37 +16,261 @@ import type {
 import { appDataDir } from './app-paths';
 import { extractArchive, findFileRecursive } from './archive-utils';
 import { configDir } from './settings';
-import { findExecutableInPath, resolveOpenAiKey, resolveSpeechApiKey } from './speech';
+import {
+  findExecutableInPath,
+  resolveDashScopeKey,
+  resolveGroqKey,
+  resolveOpenAiKey,
+  resolveSpeechApiKey,
+} from './speech';
 
-export const WHISPER_MODELS: WhisperModelSpec[] = [
+const HF_WHISPER_BASE = 'https://huggingface.co/ggerganov/whisper.cpp/resolve/main';
+const SHERPA_ASR_RELEASE_BASE = 'https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models';
+const SHERPA_RUNTIME_VERSION = 'v2.0.3';
+
+export const SPEECH_MODEL_CATALOG: WhisperModelSpec[] = [
+  // --- whisper.cpp engine (GGML) ---
   {
     id: 'large-v3-turbo-q5_0',
+    engine: 'whisper_cpp',
+    modelFormat: 'file',
     fileName: 'ggml-large-v3-turbo-q5_0.bin',
     sizeBytes: 574_041_195,
-    url: 'https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q5_0.bin',
+    url: `${HF_WHISPER_BASE}/ggml-large-v3-turbo-q5_0.bin`,
     label: 'Whisper Large-v3-Turbo (q5_0 · ~574 MB)',
-    description: 'Best multilingual & mixed-language (code-switching) accuracy.',
+    description: 'Best Whisper balance of multilingual code-switching accuracy and speed.',
     recommended: true,
   },
   {
+    id: 'tiny-q5_1',
+    engine: 'whisper_cpp',
+    modelFormat: 'file',
+    fileName: 'ggml-tiny-q5_1.bin',
+    sizeBytes: 32_152_673,
+    url: `${HF_WHISPER_BASE}/ggml-tiny-q5_1.bin`,
+    label: 'Whisper Tiny (q5_1 · ~32 MB)',
+    description: 'Ultra-lightweight Whisper model for minimal RAM and instant response.',
+    recommended: false,
+  },
+  {
+    id: 'base-q5_1',
+    engine: 'whisper_cpp',
+    modelFormat: 'file',
+    fileName: 'ggml-base-q5_1.bin',
+    sizeBytes: 59_707_625,
+    url: `${HF_WHISPER_BASE}/ggml-base-q5_1.bin`,
+    label: 'Whisper Base (q5_1 · ~60 MB)',
+    description: 'Compact multilingual Whisper with very fast CPU decoding.',
+    recommended: false,
+  },
+  {
     id: 'small-q5_1',
+    engine: 'whisper_cpp',
+    modelFormat: 'file',
     fileName: 'ggml-small-q5_1.bin',
     sizeBytes: 190_085_487,
-    url: 'https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small-q5_1.bin',
+    url: `${HF_WHISPER_BASE}/ggml-small-q5_1.bin`,
     label: 'Whisper Small (q5_1 · ~190 MB)',
-    description: 'Lightweight — Lower disk & RAM footprint for modest hardware.',
+    description: 'Lightweight — lower disk & RAM footprint for modest hardware.',
+    recommended: false,
+  },
+  {
+    id: 'medium-q5_0',
+    engine: 'whisper_cpp',
+    modelFormat: 'file',
+    fileName: 'ggml-medium-q5_0.bin',
+    sizeBytes: 539_212_467,
+    url: `${HF_WHISPER_BASE}/ggml-medium-q5_0.bin`,
+    label: 'Whisper Medium (q5_0 · ~539 MB)',
+    description: 'Higher multilingual precision than Small on standard CPUs.',
+    recommended: false,
+  },
+  {
+    id: 'large-v3-turbo-q8_0',
+    engine: 'whisper_cpp',
+    modelFormat: 'file',
+    fileName: 'ggml-large-v3-turbo-q8_0.bin',
+    sizeBytes: 874_188_075,
+    url: `${HF_WHISPER_BASE}/ggml-large-v3-turbo-q8_0.bin`,
+    label: 'Whisper Large-v3-Turbo (q8_0 · ~874 MB)',
+    description: 'Higher-precision 8-bit quantized Large-v3-Turbo.',
+    recommended: false,
+  },
+  {
+    id: 'large-v3-q5_0',
+    engine: 'whisper_cpp',
+    modelFormat: 'file',
+    fileName: 'ggml-large-v3-q5_0.bin',
+    sizeBytes: 1_081_140_203,
+    url: `${HF_WHISPER_BASE}/ggml-large-v3-q5_0.bin`,
+    label: 'Whisper Large-v3 (q5_0 · ~1.08 GB)',
+    description: 'Full Large-v3 capacity quantized for tough accents and domain terms.',
+    recommended: false,
+  },
+  {
+    id: 'large-v3',
+    engine: 'whisper_cpp',
+    modelFormat: 'file',
+    fileName: 'ggml-large-v3.bin',
+    sizeBytes: 3_095_033_483,
+    url: `${HF_WHISPER_BASE}/ggml-large-v3.bin`,
+    label: 'Whisper Large-v3 Full FP16 (~3.1 GB)',
+    description: 'Unquantized flagship Whisper weights for maximum accuracy.',
+    recommended: false,
+  },
+
+  // --- sherpa-onnx engine (Whisper ONNX + Qwen3-ASR + SenseVoice + Parakeet + FunASR + Cohere) ---
+  {
+    id: 'sherpa-qwen3-asr-0.6b-int8',
+    engine: 'sherpa_onnx',
+    sherpaKind: 'qwen3_asr',
+    modelFormat: 'archive',
+    fileName: 'sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25.tar.bz2',
+    sizeBytes: 878_702_423,
+    url: `${SHERPA_ASR_RELEASE_BASE}/sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25.tar.bz2`,
+    label: 'Qwen3-ASR 0.6B (INT8 · ~879 MB)',
+    description: 'Multilingual 52+ languages/dialects, strong accents & noisy speech.',
+    recommended: true,
+  },
+  {
+    id: 'sherpa-qwen3-asr-1.7b-int8',
+    engine: 'sherpa_onnx',
+    sherpaKind: 'qwen3_asr',
+    modelFormat: 'hf_repo',
+    fileName: 'sherpa-onnx-qwen3-asr-1.7B-int8',
+    sizeBytes: 2_403_800_000,
+    hfRepo: 'thieunv-asilla/sherpa-onnx-qwen3-asr-1.7B-int8',
+    url: 'https://huggingface.co/thieunv-asilla/sherpa-onnx-qwen3-asr-1.7B-int8',
+    label: 'Qwen3-ASR 1.7B (INT8 · ~2.4 GB)',
+    description: 'Large high-accuracy Qwen3-ASR 1.7B ONNX model for complex multilingual speech.',
+    recommended: false,
+  },
+  {
+    id: 'sherpa-sense-voice-int8',
+    engine: 'sherpa_onnx',
+    sherpaKind: 'sense_voice',
+    modelFormat: 'archive',
+    fileName: 'sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2025-09-09.tar.bz2',
+    sizeBytes: 165_783_878,
+    url: `${SHERPA_ASR_RELEASE_BASE}/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2025-09-09.tar.bz2`,
+    label: 'SenseVoice Small (INT8 · ~166 MB)',
+    description: 'Ultra-low-latency non-autoregressive ASR (ZH/EN/JA/KO/YUE) + ITN.',
+    recommended: false,
+  },
+  {
+    id: 'sherpa-parakeet-tdt-0.6b-v3-int8',
+    engine: 'sherpa_onnx',
+    sherpaKind: 'nemo_transducer',
+    modelFormat: 'archive',
+    fileName: 'sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8.tar.bz2',
+    sizeBytes: 487_211_443,
+    url: `${SHERPA_ASR_RELEASE_BASE}/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8.tar.bz2`,
+    label: 'NVIDIA Parakeet TDT 0.6B v3 (INT8 · ~487 MB)',
+    description: 'Fast NeMo Transducer multilingual English/European ASR.',
+    recommended: false,
+  },
+  {
+    id: 'sherpa-funasr-nano-int8',
+    engine: 'sherpa_onnx',
+    sherpaKind: 'funasr_nano',
+    modelFormat: 'archive',
+    fileName: 'sherpa-onnx-funasr-nano-int8-2025-12-30.tar.bz2',
+    sizeBytes: 841_730_611,
+    url: `${SHERPA_ASR_RELEASE_BASE}/sherpa-onnx-funasr-nano-int8-2025-12-30.tar.bz2`,
+    label: 'FunASR Nano (INT8 · ~842 MB)',
+    description: 'Qwen3-backed multimodal LLM speech recognition with ITN.',
+    recommended: false,
+  },
+  {
+    id: 'sherpa-cohere-transcribe-14-lang-int8',
+    engine: 'sherpa_onnx',
+    sherpaKind: 'cohere_transcribe',
+    modelFormat: 'archive',
+    fileName: 'sherpa-onnx-cohere-transcribe-14-lang-int8-2026-04-01.tar.bz2',
+    sizeBytes: 1_699_791_751,
+    url: `${SHERPA_ASR_RELEASE_BASE}/sherpa-onnx-cohere-transcribe-14-lang-int8-2026-04-01.tar.bz2`,
+    label: 'Cohere Transcribe 14-Lang (INT8 · ~1.7 GB)',
+    description: 'Large 14-language high-accuracy encoder-decoder with punctuation & ITN.',
+    recommended: false,
+  },
+  {
+    id: 'sherpa-whisper-tiny',
+    engine: 'sherpa_onnx',
+    sherpaKind: 'whisper',
+    modelFormat: 'archive',
+    fileName: 'sherpa-onnx-whisper-tiny.tar.bz2',
+    sizeBytes: 116_204_861,
+    url: `${SHERPA_ASR_RELEASE_BASE}/sherpa-onnx-whisper-tiny.tar.bz2`,
+    label: 'Whisper Tiny ONNX (~116 MB · sherpa-onnx)',
+    description: 'Smallest Whisper ONNX model running on sherpa-onnx.',
+    recommended: false,
+  },
+  {
+    id: 'sherpa-whisper-base',
+    engine: 'sherpa_onnx',
+    sherpaKind: 'whisper',
+    modelFormat: 'archive',
+    fileName: 'sherpa-onnx-whisper-base.tar.bz2',
+    sizeBytes: 207_557_382,
+    url: `${SHERPA_ASR_RELEASE_BASE}/sherpa-onnx-whisper-base.tar.bz2`,
+    label: 'Whisper Base ONNX (~208 MB · sherpa-onnx)',
+    description: 'Fast compact Whisper ONNX running on sherpa-onnx.',
+    recommended: false,
+  },
+  {
+    id: 'sherpa-whisper-small',
+    engine: 'sherpa_onnx',
+    sherpaKind: 'whisper',
+    modelFormat: 'archive',
+    fileName: 'sherpa-onnx-whisper-small.tar.bz2',
+    sizeBytes: 639_387_718,
+    url: `${SHERPA_ASR_RELEASE_BASE}/sherpa-onnx-whisper-small.tar.bz2`,
+    label: 'Whisper Small ONNX (~639 MB · sherpa-onnx)',
+    description: 'Balanced multilingual Whisper ONNX running on sherpa-onnx.',
+    recommended: false,
+  },
+  {
+    id: 'sherpa-whisper-turbo',
+    engine: 'sherpa_onnx',
+    sherpaKind: 'whisper',
+    modelFormat: 'archive',
+    fileName: 'sherpa-onnx-whisper-turbo.tar.bz2',
+    sizeBytes: 563_790_207,
+    url: `${SHERPA_ASR_RELEASE_BASE}/sherpa-onnx-whisper-turbo.tar.bz2`,
+    label: 'Whisper Large-v3-Turbo ONNX (~564 MB · sherpa-onnx)',
+    description: 'High-speed Whisper Turbo ONNX running on sherpa-onnx.',
+    recommended: false,
+  },
+  {
+    id: 'sherpa-whisper-large-v3',
+    engine: 'sherpa_onnx',
+    sherpaKind: 'whisper',
+    modelFormat: 'archive',
+    fileName: 'sherpa-onnx-whisper-large-v3.tar.bz2',
+    sizeBytes: 1_068_482_488,
+    url: `${SHERPA_ASR_RELEASE_BASE}/sherpa-onnx-whisper-large-v3.tar.bz2`,
+    label: 'Whisper Large-v3 ONNX (~1.07 GB · sherpa-onnx)',
+    description: 'Full Whisper Large-v3 ONNX weights running on sherpa-onnx.',
     recommended: false,
   },
 ];
 
+export const WHISPER_MODELS = SPEECH_MODEL_CATALOG;
+
 interface StoredCustomSpeechModel {
   id: string;
+  engine?: SpeechEngineKind;
+  sherpaKind?: SherpaModelKind;
   label: string;
   description: string;
   source: 'custom_url' | 'custom_local';
   fileName: string;
   url?: string;
   localPath?: string;
+}
+
+export function sherpaModelsDir(): string {
+  return path.join(speechModelsDir(), 'sherpa');
 }
 
 export function speechDataDir(): string {
@@ -115,6 +341,218 @@ export interface WhisperBinaryAsset {
   binaryName: string;
 }
 
+function isHuggingFaceModelUrl(url: string): string | null {
+  try {
+    const u = new URL(url);
+    if (!u.hostname.endsWith('huggingface.co')) return null;
+    const parts = u.pathname.split('/').filter(Boolean);
+    if (parts.length === 2) {
+      return `${parts[0]}/${parts[1]}`;
+    }
+    if (parts.length >= 3 && (parts[2] === 'tree' || parts[2] === 'blob')) {
+      return `${parts[0]}/${parts[1]}`;
+    }
+  } catch {
+    // ignore
+  }
+  return null;
+}
+
+export function resolveSherpaBinaryAsset(
+  platform: NodeJS.Platform = process.platform,
+  arch: string = process.arch,
+): WhisperBinaryAsset | null {
+  let fileName = '';
+  let binaryName = 'sherpa-onnx-offline';
+
+  if (platform === 'linux') {
+    fileName =
+      arch === 'arm64'
+        ? `sherpa-onnx-${SHERPA_RUNTIME_VERSION}-linux-aarch64-static.tar.bz2`
+        : `sherpa-onnx-${SHERPA_RUNTIME_VERSION}-linux-x64-static-no-tts.tar.bz2`;
+  } else if (platform === 'darwin') {
+    fileName = `sherpa-onnx-${SHERPA_RUNTIME_VERSION}-osx-universal2-static-no-tts.tar.bz2`;
+  } else if (platform === 'win32') {
+    binaryName = 'sherpa-onnx-offline.exe';
+    if (arch !== 'x64') return null;
+    fileName = `sherpa-onnx-${SHERPA_RUNTIME_VERSION}-win-x64-static-MT-Release-no-tts.tar.bz2`;
+  } else {
+    return null;
+  }
+
+  return {
+    fileName,
+    binaryName,
+    url: `https://github.com/k2-fsa/sherpa-onnx/releases/download/${SHERPA_RUNTIME_VERSION}/${fileName}`,
+  };
+}
+
+export function findManagedSherpaBinary(): string | null {
+  const found = findManagedWhisperBinary(['sherpa-onnx-offline', 'sherpa-onnx']);
+  return found;
+}
+
+function hasOnnxFiles(dir: string, depth = 0): boolean {
+  if (!dir || depth > 2 || !fs.existsSync(dir)) return false;
+  try {
+    const entries = fs.readdirSync(dir, { withFileTypes: true });
+    for (const e of entries) {
+      if (e.isFile() && e.name.endsWith('.onnx')) return true;
+      if (e.isDirectory() && hasOnnxFiles(path.join(dir, e.name), depth + 1)) return true;
+    }
+  } catch {
+    return false;
+  }
+  return false;
+}
+
+export function resolveSherpaModelRoot(baseDir: string): string {
+  if (!fs.existsSync(baseDir)) return baseDir;
+  const entries = fs.readdirSync(baseDir, { withFileTypes: true }).filter((e) => !e.name.startsWith('.'));
+  const filesHere = entries.some((e) => e.isFile() && (e.name.endsWith('.onnx') || e.name === 'tokens.txt'));
+  if (!filesHere && entries.length === 1 && entries[0].isDirectory()) {
+    return path.join(baseDir, entries[0].name);
+  }
+  return baseDir;
+}
+
+function findMatchingOnnx(rootDir: string, regex: RegExp): string {
+  const files = fs.readdirSync(rootDir).filter((f) => f.endsWith('.onnx') && regex.test(f));
+  if (files.length === 0) return '';
+  const int8 = files.find((f) => f.includes('int8'));
+  return path.join(rootDir, int8 || files[0]);
+}
+
+function detectSherpaKindFromDir(rootDir: string): SherpaModelKind {
+  const files = fs.readdirSync(rootDir);
+  if (files.some((f) => f.includes('conv_frontend'))) return 'qwen3_asr';
+  if (files.some((f) => f.includes('encoder_adaptor'))) return 'funasr_nano';
+  if (files.some((f) => f.includes('joiner'))) return 'nemo_transducer';
+  if (files.some((f) => f.includes('cohere')) || files.some((f) => f.includes('cross_attn'))) {
+    return 'cohere_transcribe';
+  }
+  if (files.some((f) => f.includes('encoder')) && files.some((f) => f.includes('decoder'))) {
+    return 'whisper';
+  }
+  return 'sense_voice';
+}
+
+export function buildSherpaOfflineArgs(
+  modelDir: string,
+  kind: SherpaModelKind | undefined,
+  wavPath: string,
+  language?: string,
+): string[] {
+  const root = resolveSherpaModelRoot(modelDir);
+  const resolvedKind = kind || detectSherpaKindFromDir(root);
+  const threads = String(Math.min(8, Math.max(2, os.cpus().length || 4)));
+  const tokensPath = path.join(root, 'tokens.txt');
+  const tokens = fs.existsSync(tokensPath) ? tokensPath : '';
+  const langCode = language && language !== 'auto' ? language.split('-')[0].toLowerCase() : '';
+  const args: string[] = [`--num-threads=${threads}`];
+
+  if (resolvedKind === 'qwen3_asr') {
+    const conv = findMatchingOnnx(root, /conv_frontend/i);
+    const enc = findMatchingOnnx(root, /^encoder|encoder/i);
+    const dec = findMatchingOnnx(root, /decoder/i);
+    const tokDir = fs.existsSync(path.join(root, 'tokenizer')) ? path.join(root, 'tokenizer') : root;
+    if (!conv || !enc || !dec) {
+      throw new Error(`Missing Qwen3-ASR ONNX weights in ${root}`);
+    }
+    args.push(
+      `--qwen3-asr-conv-frontend=${conv}`,
+      `--qwen3-asr-encoder=${enc}`,
+      `--qwen3-asr-decoder=${dec}`,
+      `--qwen3-asr-tokenizer=${tokDir}`,
+    );
+  } else if (resolvedKind === 'sense_voice') {
+    const model = findMatchingOnnx(root, /^model|sense/i);
+    if (!model || !tokens) {
+      throw new Error(`Missing SenseVoice model.onnx or tokens.txt in ${root}`);
+    }
+    const svLang = ['zh', 'en', 'ja', 'ko', 'yue'].includes(langCode) ? langCode : 'auto';
+    args.push(
+      `--sense-voice-model=${model}`,
+      `--tokens=${tokens}`,
+      `--sense-voice-language=${svLang}`,
+      '--sense-voice-use-itn=true',
+    );
+  } else if (resolvedKind === 'nemo_transducer') {
+    const enc = findMatchingOnnx(root, /encoder/i);
+    const dec = findMatchingOnnx(root, /decoder/i);
+    const joiner = findMatchingOnnx(root, /joiner/i);
+    if (!enc || !dec || !joiner || !tokens) {
+      throw new Error(`Missing NeMo Transducer ONNX files in ${root}`);
+    }
+    args.push(
+      '--model-type=nemo_transducer',
+      `--encoder=${enc}`,
+      `--decoder=${dec}`,
+      `--joiner=${joiner}`,
+      `--tokens=${tokens}`,
+    );
+  } else if (resolvedKind === 'funasr_nano') {
+    const adaptor = findMatchingOnnx(root, /encoder_adaptor/i);
+    const llm = findMatchingOnnx(root, /^llm|llm/i);
+    const emb = findMatchingOnnx(root, /embedding/i);
+    const tokDir = fs.existsSync(path.join(root, 'tokenizer')) ? path.join(root, 'tokenizer') : root;
+    if (!adaptor || !llm || !emb) {
+      throw new Error(`Missing FunASR-Nano ONNX weights in ${root}`);
+    }
+    args.push(
+      `--funasr-nano-encoder-adaptor=${adaptor}`,
+      `--funasr-nano-llm=${llm}`,
+      `--funasr-nano-embedding=${emb}`,
+      `--funasr-nano-tokenizer=${tokDir}`,
+      '--funasr-nano-itn=true',
+    );
+    if (langCode) {
+      args.push(`--funasr-nano-language=${langCode}`);
+    }
+  } else if (resolvedKind === 'cohere_transcribe') {
+    const enc = findMatchingOnnx(root, /encoder/i);
+    const dec = findMatchingOnnx(root, /decoder/i);
+    if (!enc || !dec || !tokens) {
+      throw new Error(`Missing Cohere Transcribe ONNX files in ${root}`);
+    }
+    args.push(
+      `--cohere-transcribe-encoder=${enc}`,
+      `--cohere-transcribe-decoder=${dec}`,
+      `--tokens=${tokens}`,
+      '--cohere-transcribe-use-punct=true',
+      '--cohere-transcribe-use-itn=true',
+    );
+    if (langCode) {
+      args.push(`--cohere-transcribe-language=${langCode}`);
+    }
+  } else {
+    // Whisper ONNX
+    const enc = findMatchingOnnx(root, /encoder/i);
+    const dec = findMatchingOnnx(root, /decoder/i);
+    const whisperTokens =
+      tokens ||
+      fs
+        .readdirSync(root)
+        .filter((f) => f.endsWith('tokens.txt'))
+        .map((f) => path.join(root, f))[0] ||
+      '';
+    if (!enc || !dec || !whisperTokens) {
+      throw new Error(`Missing Whisper ONNX encoder/decoder/tokens in ${root}`);
+    }
+    args.push(
+      `--whisper-encoder=${enc}`,
+      `--whisper-decoder=${dec}`,
+      `--tokens=${whisperTokens}`,
+      '--whisper-task=transcribe',
+    );
+    if (langCode) {
+      args.push(`--whisper-language=${langCode}`);
+    }
+  }
+
+  args.push(wavPath);
+  return args;
+}
 export function resolveWhisperBinaryAsset(
   platform: NodeJS.Platform = process.platform,
   arch: string = process.arch,
@@ -178,47 +616,99 @@ export function findManagedOnlyRuntimePath(): string | null {
 export function listSpeechModels(preferredModelId?: string): SpeechModelEntry[] {
   const entries: SpeechModelEntry[] = [];
   const modelsDir = speechModelsDir();
+  const sModelsDir = sherpaModelsDir();
   const seenFiles = new Set<string>();
+  const seenSherpaDirs = new Set<string>();
 
-  for (const spec of WHISPER_MODELS) {
-    const candidate = path.join(modelsDir, spec.fileName);
-    const exists = fs.existsSync(candidate);
-    if (exists) seenFiles.add(spec.fileName);
-    entries.push({
-      id: spec.id,
-      label: spec.label,
-      description: spec.description,
-      fileName: spec.fileName,
-      sizeBytes: spec.sizeBytes,
-      source: 'builtin',
-      url: spec.url,
-      installed: exists,
-      resolvedPath: exists ? candidate : null,
-      active: false,
-      recommended: spec.recommended,
-    });
+  for (const spec of SPEECH_MODEL_CATALOG) {
+    if (spec.engine === 'sherpa_onnx') {
+      const targetDir = path.join(sModelsDir, spec.id);
+      const exists = hasOnnxFiles(targetDir);
+      if (exists) seenSherpaDirs.add(spec.id);
+      entries.push({
+        id: spec.id,
+        engine: 'sherpa_onnx',
+        sherpaKind: spec.sherpaKind,
+        modelFormat: spec.modelFormat,
+        label: spec.label,
+        description: spec.description,
+        fileName: spec.fileName,
+        sizeBytes: spec.sizeBytes,
+        source: 'builtin',
+        url: spec.url,
+        hfRepo: spec.hfRepo,
+        installed: exists,
+        resolvedPath: exists ? targetDir : null,
+        active: false,
+        recommended: spec.recommended,
+      });
+    } else {
+      const candidate = path.join(modelsDir, spec.fileName);
+      const exists = fs.existsSync(candidate);
+      if (exists) seenFiles.add(spec.fileName);
+      entries.push({
+        id: spec.id,
+        engine: 'whisper_cpp',
+        modelFormat: 'file',
+        label: spec.label,
+        description: spec.description,
+        fileName: spec.fileName,
+        sizeBytes: spec.sizeBytes,
+        source: 'builtin',
+        url: spec.url,
+        installed: exists,
+        resolvedPath: exists ? candidate : null,
+        active: false,
+        recommended: spec.recommended,
+      });
+    }
   }
 
   for (const custom of loadCustomSpeechModels()) {
+    const engine: SpeechEngineKind = custom.engine === 'sherpa_onnx' ? 'sherpa_onnx' : 'whisper_cpp';
     if (custom.source === 'custom_local') {
       const p = custom.localPath ? path.resolve(custom.localPath) : '';
-      const exists = Boolean(p && fs.existsSync(p));
+      const exists =
+        engine === 'sherpa_onnx' ? hasOnnxFiles(p) : Boolean(p && fs.existsSync(p));
       let sizeBytes: number | undefined;
-      if (exists) {
+      if (exists && engine === 'whisper_cpp') {
         try {
           sizeBytes = fs.statSync(p).size;
         } catch {}
       }
       entries.push({
         id: custom.id,
+        engine,
+        sherpaKind: custom.sherpaKind,
+        modelFormat: engine === 'sherpa_onnx' ? 'directory' : 'file',
         label: custom.label,
-        description: custom.description || `Local file: ${p}`,
+        description: custom.description || `Local model: ${p}`,
         fileName: custom.fileName || path.basename(p),
         sizeBytes,
         source: 'custom_local',
         localPath: custom.localPath,
         installed: exists,
         resolvedPath: exists ? p : null,
+        active: false,
+      });
+    } else if (engine === 'sherpa_onnx') {
+      const targetDir = path.join(sModelsDir, custom.id);
+      const exists = hasOnnxFiles(targetDir);
+      if (exists) seenSherpaDirs.add(custom.id);
+      const hfRepo = custom.url ? isHuggingFaceModelUrl(custom.url) || undefined : undefined;
+      entries.push({
+        id: custom.id,
+        engine: 'sherpa_onnx',
+        sherpaKind: custom.sherpaKind,
+        modelFormat: hfRepo ? 'hf_repo' : 'archive',
+        label: custom.label,
+        description: custom.description || `Custom Sherpa-ONNX model`,
+        fileName: custom.fileName,
+        source: 'custom_url',
+        url: custom.url,
+        hfRepo,
+        installed: exists,
+        resolvedPath: exists ? targetDir : null,
         active: false,
       });
     } else {
@@ -233,6 +723,8 @@ export function listSpeechModels(preferredModelId?: string): SpeechModelEntry[] 
       }
       entries.push({
         id: custom.id,
+        engine: 'whisper_cpp',
+        modelFormat: 'file',
         label: custom.label,
         description: custom.description || `Custom URL model (${custom.fileName})`,
         fileName: custom.fileName,
@@ -262,10 +754,37 @@ export function listSpeechModels(preferredModelId?: string): SpeechModelEntry[] 
         }
         entries.push({
           id: `local:${f}`,
+          engine: 'whisper_cpp',
+          modelFormat: 'file',
           label: f,
-          description: `Discovered model file in ${modelsDir}`,
+          description: `Discovered GGML file in ${modelsDir}`,
           fileName: f,
           sizeBytes,
+          source: 'custom_local',
+          localPath: full,
+          installed: true,
+          resolvedPath: full,
+          active: false,
+        });
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  if (fs.existsSync(sModelsDir)) {
+    try {
+      for (const d of fs.readdirSync(sModelsDir, { withFileTypes: true })) {
+        if (!d.isDirectory() || seenSherpaDirs.has(d.name)) continue;
+        const full = path.join(sModelsDir, d.name);
+        if (!hasOnnxFiles(full)) continue;
+        entries.push({
+          id: `sherpa-local:${d.name}`,
+          engine: 'sherpa_onnx',
+          modelFormat: 'directory',
+          label: d.name,
+          description: `Discovered Sherpa-ONNX model in ${sModelsDir}`,
+          fileName: d.name,
           source: 'custom_local',
           localPath: full,
           installed: true,
@@ -300,7 +819,7 @@ export function listSpeechModels(preferredModelId?: string): SpeechModelEntry[] 
 
 export function listInstalledWhisperModelFiles(): string[] {
   const fromEntries = listSpeechModels()
-    .filter((m) => m.installed && m.resolvedPath)
+    .filter((m) => m.engine === 'whisper_cpp' && m.installed && m.resolvedPath)
     .map((m) => m.resolvedPath!);
   const extraDirs = [
     path.join(os.homedir(), '.cache', 'whisper'),
@@ -349,6 +868,7 @@ export function addCustomSpeechModel(
   const id = `custom_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
   const customList = loadCustomSpeechModels();
 
+  const engine: SpeechEngineKind = input.engine === 'sherpa_onnx' ? 'sherpa_onnx' : 'whisper_cpp';
   if (input.source === 'custom_url') {
     const rawUrl = (input.url || '').trim();
     if (!/^https?:\/\//i.test(rawUrl)) {
@@ -356,13 +876,15 @@ export function addCustomSpeechModel(
     }
     let fileName = deriveSafeBinFileName(rawUrl, id);
     if (
-      WHISPER_MODELS.some((m) => m.fileName === fileName) ||
+      SPEECH_MODEL_CATALOG.some((m) => m.fileName === fileName) ||
       customList.some((m) => m.fileName === fileName)
     ) {
       fileName = `${id}-${fileName}`;
     }
     customList.push({
       id,
+      engine,
+      sherpaKind: input.sherpaKind,
       label,
       description: description || `Custom model from URL`,
       source: 'custom_url',
@@ -373,23 +895,30 @@ export function addCustomSpeechModel(
   } else {
     const rawPath = (input.localPath || '').trim();
     if (!rawPath) {
-      return { ok: false, error: 'Local model file path is required.' };
+      return { ok: false, error: 'Local model path is required.' };
     }
     const resolved = path.resolve(rawPath);
     if (!fs.existsSync(resolved)) {
-      return { ok: false, error: `Model file does not exist: ${resolved}` };
+      return { ok: false, error: `Model path does not exist: ${resolved}` };
     }
     try {
-      if (!fs.statSync(resolved).isFile()) {
+      const st = fs.statSync(resolved);
+      if (engine === 'sherpa_onnx') {
+        if (!st.isDirectory() && !st.isFile()) {
+          return { ok: false, error: `Selected path is invalid: ${resolved}` };
+        }
+      } else if (!st.isFile()) {
         return { ok: false, error: `Selected path is not a file: ${resolved}` };
       }
     } catch {
-      return { ok: false, error: `Cannot read file: ${resolved}` };
+      return { ok: false, error: `Cannot read path: ${resolved}` };
     }
     customList.push({
       id,
+      engine,
+      sherpaKind: input.sherpaKind,
       label,
-      description: description || `Local model file`,
+      description: description || `Local model`,
       source: 'custom_local',
       fileName: path.basename(resolved),
       localPath: resolved,
@@ -416,6 +945,8 @@ export function updateCustomSpeechModel(
     return { ok: false, error: 'Model name cannot be empty.' };
   }
   const nextDesc = patch.description !== undefined ? patch.description.trim() : existing.description;
+  if (patch.engine !== undefined) existing.engine = patch.engine;
+  if (patch.sherpaKind !== undefined) existing.sherpaKind = patch.sherpaKind;
 
   if (existing.source === 'custom_url') {
     const nextUrl = patch.url !== undefined ? patch.url.trim() : existing.url || '';
@@ -429,7 +960,7 @@ export function updateCustomSpeechModel(
     const nextPath = patch.localPath !== undefined ? patch.localPath.trim() : existing.localPath || '';
     const resolved = path.resolve(nextPath);
     if (!nextPath || !fs.existsSync(resolved)) {
-      return { ok: false, error: `Local model file does not exist: ${resolved}` };
+      return { ok: false, error: `Local model path does not exist: ${resolved}` };
     }
     existing.label = nextLabel;
     existing.description = nextDesc;
@@ -446,18 +977,19 @@ export function updateCustomSpeechModel(
 export function getSpeechStatus(settings?: Partial<AppSettings>): SpeechStatus {
   const hasGemini = Boolean(resolveSpeechApiKey());
   const hasOpenAi = Boolean(resolveOpenAiKey());
-  const hasCloudKey = hasGemini || hasOpenAi;
+  const hasGroq = Boolean(resolveGroqKey());
+  const hasDashScope = Boolean(resolveDashScopeKey());
+  const hasCloudKey = hasGemini || hasOpenAi || hasGroq || hasDashScope;
 
-  const serverOrCli = findManagedWhisperBinary([
+  const whisperBin = findManagedWhisperBinary([
     'whisper-server',
     'whisper-cli',
     'whisper-cpp',
     'whisper.cpp',
-    'whisper',
-    'faster-whisper',
-    'sherpa-onnx-offline',
-    'vosk-transcriber',
   ]);
+  const sherpaBin = findManagedSherpaBinary();
+  const externalCli = findExecutableInPath(['whisper', 'faster-whisper', 'vosk-transcriber']);
+  const serverOrCli = whisperBin || sherpaBin || (externalCli && !externalCli.includes('/tmp/.mount_') ? externalCli : null);
   const managedRuntimePath = findManagedOnlyRuntimePath();
   const models = listSpeechModels(settings?.speechModel);
   const activeEntry = models.find((m) => m.active) || null;
@@ -472,17 +1004,24 @@ export function getSpeechStatus(settings?: Partial<AppSettings>): SpeechStatus {
     cloudProviders: {
       gemini: hasGemini,
       openai: hasOpenAi,
+      groq: hasGroq,
+      dashscope: hasDashScope,
     },
     hasLocalEngine: Boolean(serverOrCli || hasCustomLocalBackend),
     hasCustomLocalBackend,
     hasLocalModel: Boolean(activeModelPath || hasCustomLocalBackend),
-    managedRuntimeInstalled: Boolean(managedRuntimePath),
-    managedRuntimePath,
+    managedRuntimeInstalled: Boolean(managedRuntimePath || sherpaBin),
+    managedRuntimePath: managedRuntimePath || sherpaBin,
+    runtimes: {
+      whisperCpp: { installed: Boolean(whisperBin), path: whisperBin },
+      sherpaOnnx: { installed: Boolean(sherpaBin), path: sherpaBin },
+    },
     installedModels: installedIds,
     activeModelId: activeEntry?.id || null,
     activeModelPath,
+    activeEngine: activeEntry?.engine || null,
     engineBinary: serverOrCli,
-    catalog: WHISPER_MODELS,
+    catalog: SPEECH_MODEL_CATALOG,
     models,
   };
 }
@@ -779,6 +1318,150 @@ async function ensureWhisperEngineBinary(
   return null;
 }
 
+async function ensureSherpaEngineBinary(
+  onProgress: (p: SpeechInstallProgress) => void,
+  modelId: string,
+  signal: AbortSignal,
+): Promise<string | null> {
+  const existing = findManagedSherpaBinary();
+  if (existing) return existing;
+
+  const asset = resolveSherpaBinaryAsset();
+  if (!asset) return null;
+
+  const stagingDir = createPersistentStagingDir('sherpa-runtime-');
+  try {
+    const archivePath = path.join(stagingDir, asset.fileName);
+    const extractDir = path.join(stagingDir, 'out');
+    onProgress({
+      modelId,
+      stage: 'installing_engine',
+      percent: 10,
+      detail: `Downloading sherpa-onnx ${SHERPA_RUNTIME_VERSION} runtime...`,
+    });
+    await downloadModelFile(
+      asset.url,
+      archivePath,
+      ({ percent }) => {
+        onProgress({
+          modelId,
+          stage: 'installing_engine',
+          percent: Math.min(75, Math.max(10, Math.round(percent * 0.75))),
+          detail: `Downloading sherpa-onnx runtime (${percent}%)...`,
+        });
+      },
+      signal,
+    );
+    onProgress({
+      modelId,
+      stage: 'installing_engine',
+      percent: 85,
+      detail: 'Extracting sherpa-onnx static runtime...',
+    });
+    await extractArchive(archivePath, extractDir);
+    const extractedBin = findFileRecursive(extractDir, asset.binaryName);
+    if (extractedBin) {
+      fs.mkdirSync(speechBinDir(), { recursive: true });
+      const destBin = path.join(speechBinDir(), asset.binaryName);
+      fs.copyFileSync(extractedBin, destBin);
+      if (process.platform !== 'win32') {
+        fs.chmodSync(destBin, 0o755);
+      }
+      return findManagedSherpaBinary();
+    }
+  } catch (err) {
+    if (signal.aborted) throw err;
+  } finally {
+    try {
+      fs.rmSync(stagingDir, { recursive: true, force: true });
+    } catch {}
+  }
+  return null;
+}
+
+interface HfTreeEntry {
+  type: 'file' | 'directory';
+  path: string;
+  size?: number;
+}
+
+async function listHfRepoFiles(repoId: string, subPath = '', signal?: AbortSignal): Promise<HfTreeEntry[]> {
+  const url = `https://huggingface.co/api/models/${repoId}/tree/main${subPath ? `/${subPath}` : ''}`;
+  const res = await fetch(url, { signal, redirect: 'follow' });
+  if (!res.ok) throw new Error(`HTTP ${res.status} querying HuggingFace repo ${repoId}`);
+  const items = (await res.json()) as HfTreeEntry[];
+  const out: HfTreeEntry[] = [];
+  for (const item of items) {
+    if (item.type === 'directory' && (item.path === 'tokenizer' || item.path.endsWith('/tokenizer'))) {
+      const nested = await listHfRepoFiles(repoId, item.path, signal);
+      out.push(...nested);
+    } else if (item.type === 'file') {
+      if (
+        /\.(onnx|onnx\.data|txt|json|model|vocab|tiktoken)$/i.test(item.path) ||
+        item.path.startsWith('tokenizer/')
+      ) {
+        if (!item.path.endsWith('.gitattributes')) {
+          out.push(item);
+        }
+      }
+    }
+  }
+  return out;
+}
+
+async function downloadHuggingFaceModelRepo(
+  repoId: string,
+  destDir: string,
+  expectedBytes: number,
+  modelId: string,
+  onProgress: (p: SpeechInstallProgress) => void,
+  signal: AbortSignal,
+): Promise<void> {
+  const files = await listHfRepoFiles(repoId, '', signal);
+  if (files.length === 0) {
+    throw new Error(`No ONNX model files found in HuggingFace repo ${repoId}`);
+  }
+  const totalBytes = files.reduce((acc, f) => acc + (f.size || 0), 0) || expectedBytes;
+  const staging = createPersistentStagingDir('hf-model-');
+  try {
+    let completedBytes = 0;
+    for (const file of files) {
+      if (signal.aborted) throw new Error('Download cancelled');
+      const rel = file.path.replace(/^\/+/, '');
+      const localTarget = path.join(staging, rel);
+      const rawUrl = `https://huggingface.co/${repoId}/resolve/main/${rel}`;
+      await downloadModelFile(
+        rawUrl,
+        localTarget,
+        ({ downloadedBytes }) => {
+          const aggregate = completedBytes + downloadedBytes;
+          const pct = totalBytes > 0 ? Math.min(99, Math.round((aggregate / totalBytes) * 100)) : 0;
+          const dlMb = (aggregate / (1024 * 1024)).toFixed(1);
+          const totLabel = totalBytes > 0 ? ` / ${(totalBytes / (1024 * 1024)).toFixed(0)} MB` : ' MB';
+          onProgress({
+            modelId,
+            stage: 'downloading_model',
+            percent: pct,
+            downloadedBytes: aggregate,
+            totalBytes,
+            detail: `Downloading ${path.basename(rel)}: ${dlMb}${totLabel} (${pct}%)`,
+          });
+        },
+        signal,
+      );
+      completedBytes += file.size || (fs.existsSync(localTarget) ? fs.statSync(localTarget).size : 0);
+    }
+    fs.rmSync(destDir, { recursive: true, force: true });
+    fs.mkdirSync(path.dirname(destDir), { recursive: true });
+    fs.renameSync(staging, destDir);
+  } catch (err) {
+    try {
+      fs.rmSync(staging, { recursive: true, force: true });
+    } catch {}
+    throw err;
+  }
+}
+
 export async function installLocalWhisper(
   modelId: string,
   onProgress: (p: SpeechInstallProgress) => void,
@@ -794,10 +1477,13 @@ export async function installLocalWhisper(
   activeInstallAbort = abort;
 
   try {
-    const engineBinary = await ensureWhisperEngineBinary(onProgress, entry.id, abort.signal);
+    const isSherpa = entry.engine === 'sherpa_onnx';
+    const engineBinary = isSherpa
+      ? await ensureSherpaEngineBinary(onProgress, entry.id, abort.signal)
+      : await ensureWhisperEngineBinary(onProgress, entry.id, abort.signal);
     if (!engineBinary) {
-      const msg =
-        'Unable to set up optional whisper.cpp runtime (check internet access or configure an external local/cloud speech provider).';
+      const runtimeName = isSherpa ? 'sherpa-onnx' : 'whisper.cpp';
+      const msg = `Unable to set up optional ${runtimeName} runtime (check internet access or configure an external local/cloud speech provider).`;
       onProgress({ modelId: entry.id, stage: 'error', percent: 0, detail: msg });
       return { ok: false, error: msg };
     }
@@ -805,7 +1491,7 @@ export async function installLocalWhisper(
     if (entry.source === 'custom_local') {
       const target = entry.resolvedPath || entry.localPath || '';
       if (!target || !fs.existsSync(target)) {
-        const msg = `Local model file missing: ${target}`;
+        const msg = `Local model path missing: ${target}`;
         onProgress({ modelId: entry.id, stage: 'error', percent: 0, detail: msg });
         return { ok: false, error: msg };
       }
@@ -816,6 +1502,86 @@ export async function installLocalWhisper(
     const downloadUrl = entry.url;
     if (!downloadUrl) {
       return { ok: false, error: 'Model entry has no download URL.' };
+    }
+
+    if (isSherpa) {
+      const destDir = path.join(sherpaModelsDir(), entry.id);
+      if (!hasOnnxFiles(destDir)) {
+        const hfRepo = entry.hfRepo || isHuggingFaceModelUrl(downloadUrl);
+        if (hfRepo) {
+          onProgress({
+            modelId: entry.id,
+            stage: 'downloading_model',
+            percent: 0,
+            downloadedBytes: 0,
+            totalBytes: entry.sizeBytes || 0,
+            detail: `Fetching ${entry.label} files...`,
+          });
+          await downloadHuggingFaceModelRepo(
+            hfRepo,
+            destDir,
+            entry.sizeBytes || 0,
+            entry.id,
+            onProgress,
+            abort.signal,
+          );
+        } else {
+          const staging = createPersistentStagingDir('sherpa-model-');
+          try {
+            const archivePath = path.join(staging, path.basename(entry.fileName));
+            const extractDir = path.join(staging, 'extracted');
+            const expectedBytes = entry.sizeBytes || 0;
+            onProgress({
+              modelId: entry.id,
+              stage: 'downloading_model',
+              percent: 0,
+              downloadedBytes: 0,
+              totalBytes: expectedBytes,
+              detail: `Downloading ${entry.label}...`,
+            });
+            await downloadModelFile(
+              downloadUrl,
+              archivePath,
+              ({ downloadedBytes, totalBytes, percent }) => {
+                const dlMb = (downloadedBytes / (1024 * 1024)).toFixed(1);
+                const denom = totalBytes || expectedBytes;
+                const totLabel = denom > 0 ? ` / ${(denom / (1024 * 1024)).toFixed(0)} MB` : ' MB';
+                onProgress({
+                  modelId: entry.id,
+                  stage: 'downloading_model',
+                  percent: Math.min(92, Math.round(percent * 0.92)),
+                  downloadedBytes,
+                  totalBytes: denom,
+                  detail: `Downloading model: ${dlMb}${totLabel} (${percent}%)`,
+                });
+              },
+              abort.signal,
+            );
+            onProgress({
+              modelId: entry.id,
+              stage: 'verifying',
+              percent: 95,
+              detail: `Extracting ${entry.label}...`,
+            });
+            await extractArchive(archivePath, extractDir);
+            fs.rmSync(destDir, { recursive: true, force: true });
+            fs.mkdirSync(path.dirname(destDir), { recursive: true });
+            fs.renameSync(extractDir, destDir);
+          } finally {
+            try {
+              fs.rmSync(staging, { recursive: true, force: true });
+            } catch {}
+          }
+        }
+      }
+
+      onProgress({
+        modelId: entry.id,
+        stage: 'done',
+        percent: 100,
+        detail: `${entry.label} ready`,
+      });
+      return { ok: true, modelPath: destDir, engineBinary };
     }
 
     const destPath = path.join(speechModelsDir(), path.basename(entry.fileName));
@@ -873,7 +1639,6 @@ export function deleteLocalWhisperModel(modelId: string, removeEntry = false): b
   if (customIdx !== -1) {
     const custom = customList[customIdx];
     if (custom.source === 'custom_local') {
-      // Never delete user's external local model file; remove metadata entry only
       if (managedServerModelPath === custom.localPath) {
         shutdownManagedWhisperServer();
       }
@@ -881,13 +1646,16 @@ export function deleteLocalWhisperModel(modelId: string, removeEntry = false): b
       saveCustomSpeechModels(customList);
       return true;
     }
-    const target = path.join(speechModelsDir(), path.basename(custom.fileName));
+    const target =
+      custom.engine === 'sherpa_onnx'
+        ? path.join(sherpaModelsDir(), custom.id)
+        : path.join(speechModelsDir(), path.basename(custom.fileName));
     if (managedServerModelPath === target) {
       shutdownManagedWhisperServer();
     }
     let deleted = false;
     if (fs.existsSync(target)) {
-      fs.rmSync(target, { force: true });
+      fs.rmSync(target, { recursive: true, force: true });
       deleted = true;
     }
     if (removeEntry) {
@@ -911,7 +1679,25 @@ export function deleteLocalWhisperModel(modelId: string, removeEntry = false): b
     return false;
   }
 
-  const spec = WHISPER_MODELS.find((m) => m.id === modelId);
+  if (modelId.startsWith('sherpa-local:')) {
+    const dirName = path.basename(modelId.slice('sherpa-local:'.length));
+    const target = path.join(sherpaModelsDir(), dirName);
+    if (fs.existsSync(target)) {
+      fs.rmSync(target, { recursive: true, force: true });
+      return true;
+    }
+    return false;
+  }
+
+  const spec = SPEECH_MODEL_CATALOG.find((m) => m.id === modelId);
+  if (spec?.engine === 'sherpa_onnx') {
+    const targetDir = path.join(sherpaModelsDir(), spec.id);
+    if (fs.existsSync(targetDir)) {
+      fs.rmSync(targetDir, { recursive: true, force: true });
+      return true;
+    }
+    return false;
+  }
   const fileName = spec ? spec.fileName : modelId;
   const target = path.join(speechModelsDir(), path.basename(fileName));
   if (managedServerModelPath === target) {
@@ -924,12 +1710,22 @@ export function deleteLocalWhisperModel(modelId: string, removeEntry = false): b
   return false;
 }
 
-export function uninstallLocalWhisperRuntime(): boolean {
-  shutdownManagedWhisperServer();
+export function uninstallLocalWhisperRuntime(engine?: SpeechEngineKind): boolean {
+  if (!engine || engine === 'whisper_cpp') {
+    shutdownManagedWhisperServer();
+  }
   const binDir = speechBinDir();
   if (!fs.existsSync(binDir)) return false;
+  const whisperBins = ['whisper-server', 'whisper-server.exe', 'whisper-cli', 'whisper-cli.exe'];
+  const sherpaBins = ['sherpa-onnx-offline', 'sherpa-onnx-offline.exe'];
+  const targets =
+    engine === 'whisper_cpp'
+      ? whisperBins
+      : engine === 'sherpa_onnx'
+        ? sherpaBins
+        : [...whisperBins, ...sherpaBins];
   let removed = false;
-  for (const name of ['whisper-server', 'whisper-server.exe', 'whisper-cli', 'whisper-cli.exe']) {
+  for (const name of targets) {
     const target = path.join(binDir, name);
     if (fs.existsSync(target)) {
       fs.rmSync(target, { force: true });
@@ -949,7 +1745,7 @@ function resetManagedServerIdleTimer(): void {
   if (managedServerIdleTimer) clearTimeout(managedServerIdleTimer);
   managedServerIdleTimer = setTimeout(() => {
     shutdownManagedWhisperServer();
-  }, 5 * 60 * 1000);
+  }, 2 * 60 * 1000);
 }
 
 export function shutdownManagedWhisperServer(): void {

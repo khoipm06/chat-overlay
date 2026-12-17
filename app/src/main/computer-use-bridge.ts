@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import http from 'node:http';
+import type { MarkupAnnotation } from '../shared/types';
 
 export interface ScreenInfoPayload {
   width: number;
@@ -38,6 +39,8 @@ export interface ComputerUseBridgeDeps {
   writeClipboard: (text: string) => void;
   openUrl: (url: string) => Promise<void> | void;
   notify: (title: string, body: string) => void;
+  annotateMarkup?: (annotations: MarkupAnnotation[]) => void;
+  clearMarkup?: () => void;
 }
 
 export interface ComputerUseBridgeHandle {
@@ -161,6 +164,24 @@ export async function startComputerUseBridge(
         const title = typeof body.title === 'string' ? body.title : 'Notification';
         const msg = typeof body.body === 'string' ? body.body : '';
         deps.notify(title, msg);
+        sendJson(res, 200, { ok: true });
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/markup') {
+        const body = await readJsonBody(req);
+        const raw = Array.isArray(body.annotations) ? body.annotations : [];
+        const annotations = raw.filter(
+          (a): a is MarkupAnnotation =>
+            Boolean(a && typeof a === 'object' && (a.kind === 'box' || a.kind === 'arrow')),
+        );
+        deps.annotateMarkup?.(annotations);
+        sendJson(res, 200, { ok: true, count: annotations.length });
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/markup/clear') {
+        deps.clearMarkup?.();
         sendJson(res, 200, { ok: true });
         return;
       }

@@ -2,15 +2,19 @@ import { HARNESS_LIST } from '../shared/types';
 import type {
   AppSettings,
   AppUpdateStatus,
+  CloudSpeechProvider,
   DesktopCapabilities,
   DesktopControlMode,
   FollowUpBehavior,
   HarnessDiagnostic,
   HarnessKind,
   HeightPreset,
+  McpToolHealthItem,
   PermissionPolicy,
   RevertMode,
   ScreenshotQuality,
+  SpeechStatus,
+  VerboseOutputMode,
   WidthPreset,
 } from '../shared/types';
 import { escapeHtmlText } from './tool-presenter';
@@ -20,23 +24,70 @@ function basename(p: string): string {
   return parts[parts.length - 1] || p;
 }
 
-type SettingsTab = 'overlay' | 'safety' | 'vision' | 'harnesses';
+type SettingsTab = 'general' | 'agent' | 'voice' | 'shortcuts';
 
 export function renderTabbedSettingsDrawer(opts: {
   container: HTMLElement;
   settings: AppSettings;
   onUpdateSettings: (patch: Partial<AppSettings>) => Promise<AppSettings>;
   onClose: () => void;
+  initialTab?: SettingsTab;
 }): void {
-  let activeTab: SettingsTab = 'overlay';
+  let activeTab: SettingsTab = opts.initialTab || 'general';
   let current = opts.settings;
   let diagnostics: HarnessDiagnostic[] = [];
   let diagnosticsLoading = true;
   let desktopCaps: DesktopCapabilities | null = null;
+  let mcpHealth: McpToolHealthItem[] | null = null;
+  let mcpTesting = false;
+  let speechStatus: SpeechStatus | null = null;
+  let saveFlashTimer: ReturnType<typeof setTimeout> | null = null;
+  let inputDebounceTimer: ReturnType<typeof setTimeout> | null = null;
+  let pendingDebouncedPatch: Partial<AppSettings> = {};
   const harnessAcpState = new Map<
     HarnessKind,
     { tested: boolean; ok: boolean; latencyMs?: number; message?: string }
   >();
+
+  const setSaveIndicator = (text: string, strong = false) => {
+    const el = opts.container.querySelector<HTMLElement>('#settings-save-status');
+    if (!el) return;
+    el.textContent = text;
+    el.style.color = strong ? '#4ade80' : '';
+  };
+
+  const commitPatch = async (patch: Partial<AppSettings>) => {
+    current = await opts.onUpdateSettings(patch);
+    setSaveIndicator('Saved ✓', true);
+    if (saveFlashTimer) clearTimeout(saveFlashTimer);
+    saveFlashTimer = setTimeout(() => {
+      setSaveIndicator('Changes apply immediately', false);
+    }, 1500);
+  };
+
+  const scheduleDebouncedPatch = (patch: Partial<AppSettings>) => {
+    pendingDebouncedPatch = { ...pendingDebouncedPatch, ...patch };
+    if (inputDebounceTimer) clearTimeout(inputDebounceTimer);
+    setSaveIndicator('Saving...', false);
+    inputDebounceTimer = setTimeout(() => {
+      const toSend = pendingDebouncedPatch;
+      pendingDebouncedPatch = {};
+      inputDebounceTimer = null;
+      void commitPatch(toSend);
+    }, 240);
+  };
+
+  const flushDebouncedPatch = async () => {
+    if (inputDebounceTimer) {
+      clearTimeout(inputDebounceTimer);
+      inputDebounceTimer = null;
+    }
+    if (Object.keys(pendingDebouncedPatch).length > 0) {
+      const toSend = pendingDebouncedPatch;
+      pendingDebouncedPatch = {};
+      await commitPatch(toSend);
+    }
+  };
 
   const render = () => {
     opts.container.innerHTML = '';
@@ -44,10 +95,10 @@ export function renderTabbedSettingsDrawer(opts: {
     const tabsBar = document.createElement('div');
     tabsBar.className = 'settings-tabs';
     const tabDefs: Array<{ id: SettingsTab; label: string; icon: string }> = [
-      { id: 'overlay', label: 'Overlay', icon: 'codicon-layout-sidebar-right' },
-      { id: 'safety', label: 'Safety', icon: 'codicon-shield' },
-      { id: 'vision', label: 'Vision & Flow', icon: 'codicon-device-camera' },
-      { id: 'harnesses', label: 'Harnesses', icon: 'codicon-plug' },
+      { id: 'general', label: 'General', icon: 'codicon-settings' },
+      { id: 'agent', label: 'Agent & MCP', icon: 'codicon-plug' },
+      { id: 'voice', label: 'Voice & ASR', icon: 'codicon-mic' },
+      { id: 'shortcuts', label: 'Shortcuts', icon: 'codicon-keyboard' },
     ];
     for (const t of tabDefs) {
       const btn = document.createElement('button');
@@ -64,69 +115,128 @@ export function renderTabbedSettingsDrawer(opts: {
     const body = document.createElement('div');
     body.className = 'settings-tab-content';
 
-    if (activeTab === 'overlay') {
+    if (activeTab === 'general') {
       body.innerHTML = `
-        <div class="field-group">
-          <label>Active Workspace Directory</label>
-          <div style="display:flex;gap:6px;align-items:center;">
-            <input id="set-workspace-dir" type="text" class="field-input" readonly value="${current.workspaceDir || ''}" style="flex:1;cursor:default;" />
-            <button id="btn-browse-workspace" type="button" class="mini-action-btn" style="white-space:nowrap;padding:4px 10px;font-size:12px;">Browse...</button>
+        <div class="settings-section-card">
+          <div class="settings-section-title">Workspace &amp; Output</div>
+          <div class="field-group">
+            <label>Active Workspace Directory</label>
+            <div style="display:flex;gap:6px;align-items:center;">
+              <input id="set-workspace-dir" type="text" class="field-input" readonly value="${escapeHtmlText(current.workspaceDir || '')}" style="flex:1;cursor:default;" />
+              <button id="btn-browse-workspace" type="button" class="mini-action-btn" style="white-space:nowrap;padding:4px 10px;font-size:12px;">Browse...</button>
+            </div>
+            <div class="field-hint" style="font-size:11px;opacity:0.8;margin-top:3px;">Header chip displays: <strong>${escapeHtmlText(basename(current.workspaceDir || 'workspace'))}</strong></div>
           </div>
-          <div class="field-hint" style="font-size:11px;opacity:0.8;margin-top:3px;">Top-left chip displays: <strong>${basename(current.workspaceDir || 'workspace')}</strong></div>
+          <div class="field-group">
+            <label>Verbose Output</label>
+            <select id="set-verbose-output" class="field-select">
+              <option value="all" ${current.verboseOutput === 'all' ? 'selected' : ''}>Show All (Thinking + Tools + Answer)</option>
+              <option value="hide_thinking" ${current.verboseOutput === 'hide_thinking' ? 'selected' : ''}>Hide Thinking (Tools + Answer)</option>
+              <option value="answer_only" ${current.verboseOutput === 'answer_only' ? 'selected' : ''}>Minimal (Answer Only — Hide Thinking &amp; Tools)</option>
+            </select>
+          </div>
+          <div class="field-group">
+            <label>Follow-up While Streaming</label>
+            <select id="set-followup" class="field-select">
+              <option value="queue" ${current.followUpBehavior === 'queue' ? 'selected' : ''}>Queue until current turn finishes</option>
+              <option value="steer" ${current.followUpBehavior === 'steer' ? 'selected' : ''}>Steer immediately (Cancel &amp; redirect)</option>
+            </select>
+          </div>
+          <div class="field-group">
+            <label>Screen Capture Quality</label>
+            <select id="set-shot-quality" class="field-select">
+              <option value="compressed" ${current.screenshotQuality === 'compressed' ? 'selected' : ''}>Fast JPEG (~200 KB, max 1600px)</option>
+              <option value="original" ${current.screenshotQuality === 'original' ? 'selected' : ''}>Lossless PNG (Full resolution)</option>
+            </select>
+          </div>
         </div>
-        <div class="field-group">
-          <label>Screen Dock Edge</label>
-          <select id="set-edge" class="field-select">
-            <option value="right" ${current.edge === 'right' ? 'selected' : ''}>Right Edge</option>
-            <option value="left" ${current.edge === 'left' ? 'selected' : ''}>Left Edge</option>
-          </select>
+
+        <div class="settings-section-card">
+          <div class="settings-section-title">Sidebar Layout &amp; Appearance</div>
+          <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">
+            <div class="field-group">
+              <label>Dock Edge</label>
+              <select id="set-edge" class="field-select">
+                <option value="right" ${current.edge === 'right' ? 'selected' : ''}>Right Edge</option>
+                <option value="left" ${current.edge === 'left' ? 'selected' : ''}>Left Edge</option>
+              </select>
+            </div>
+            <div class="field-group">
+              <label>Font Size (px)</label>
+              <input id="set-font-size" type="number" min="11" max="18" class="field-input" value="${current.fontSize}" />
+            </div>
+            <div class="field-group">
+              <label>Width Preset</label>
+              <select id="set-width-preset" class="field-select">
+                <option value="narrow_15" ${current.widthPreset === 'narrow_15' ? 'selected' : ''}>15% Compact</option>
+                <option value="balanced_20" ${current.widthPreset === 'balanced_20' ? 'selected' : ''}>20% Balanced</option>
+                <option value="wide_25" ${current.widthPreset === 'wide_25' ? 'selected' : ''}>25% Wide</option>
+                <option value="custom" ${current.widthPreset === 'custom' ? 'selected' : ''}>Custom</option>
+              </select>
+            </div>
+            <div class="field-group">
+              <label>Height Preset</label>
+              <select id="set-height-preset" class="field-select">
+                <option value="compact_72" ${current.heightPreset === 'compact_72' ? 'selected' : ''}>72% Floating</option>
+                <option value="balanced_78" ${current.heightPreset === 'balanced_78' ? 'selected' : ''}>78% Balanced</option>
+                <option value="full" ${current.heightPreset === 'full' ? 'selected' : ''}>Full Height</option>
+                <option value="custom" ${current.heightPreset === 'custom' ? 'selected' : ''}>Custom</option>
+              </select>
+            </div>
+          </div>
+          <div class="field-group">
+            <label id="set-opacity-label">Opacity (${Math.round((current.opacity ?? 1) * 100)}%)</label>
+            <input id="set-opacity" type="range" min="70" max="100" value="${Math.round((current.opacity ?? 1) * 100)}" />
+          </div>
+          <label class="toggle-row">
+            <span>Show Git branch &amp; diff glance</span>
+            <input id="set-git-glance" type="checkbox" ${current.showGitGlance ? 'checked' : ''} />
+          </label>
+          <label class="toggle-row">
+            <span>Dim slightly when unfocused</span>
+            <input id="set-dim-blur" type="checkbox" ${current.dimOnBlur ? 'checked' : ''} />
+          </label>
+          <label class="toggle-row">
+            <span>Auto-hide when unfocused</span>
+            <input id="set-auto-hide" type="checkbox" ${current.autoHideOnBlur ? 'checked' : ''} />
+          </label>
+          <label class="toggle-row">
+            <span>Always attach live @screen with prompts</span>
+            <input id="set-pin-screen" type="checkbox" ${current.pinLiveScreen ? 'checked' : ''} />
+          </label>
         </div>
-        <div class="field-group">
-          <label>Sidebar Width Preset</label>
-          <select id="set-width-preset" class="field-select">
-            <option value="narrow_15" ${current.widthPreset === 'narrow_15' ? 'selected' : ''}>15% Screen Width (Compact)</option>
-            <option value="balanced_20" ${current.widthPreset === 'balanced_20' ? 'selected' : ''}>20% Screen Width (Balanced)</option>
-            <option value="wide_25" ${current.widthPreset === 'wide_25' ? 'selected' : ''}>25% Screen Width (Recommended)</option>
-            <option value="custom" ${current.widthPreset === 'custom' ? 'selected' : ''}>Custom Dragged Size</option>
-          </select>
+
+        <div class="settings-section-card">
+          <div class="settings-section-title">Power, Startup &amp; Notifications</div>
+          <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">
+            <div class="field-group">
+              <label>Sleep Idle Agent (min, 0 = off)</label>
+              <input id="set-idle-sleep" type="number" min="0" max="180" class="field-input" value="${current.idleSleepMinutes}" />
+            </div>
+            <div class="field-group">
+              <label>Annotation Auto-clear (s)</label>
+              <input id="set-markup-clear" type="number" min="0" max="120" class="field-input" value="${current.markupAutoClearSeconds}" />
+            </div>
+          </div>
+          <label class="toggle-row">
+            <span>Launch at system login (minimized to tray)</span>
+            <input id="set-launch-login" type="checkbox" ${current.launchAtLogin ? 'checked' : ''} />
+          </label>
+          <label class="toggle-row">
+            <span>Audio chime on completion &amp; approvals</span>
+            <input id="set-sound-cues" type="checkbox" ${current.soundCues ? 'checked' : ''} />
+          </label>
+          <label class="toggle-row">
+            <span>Flash taskbar on approval request</span>
+            <input id="set-flash-attn" type="checkbox" ${current.flashOnAttention ? 'checked' : ''} />
+          </label>
+          <label class="toggle-row">
+            <span>Desktop notification when hidden</span>
+            <input id="set-bg-notify" type="checkbox" ${current.backgroundNotifications ? 'checked' : ''} />
+          </label>
         </div>
-        <div class="field-group">
-          <label>Sidebar Height Preset</label>
-          <select id="set-height-preset" class="field-select">
-            <option value="compact_72" ${current.heightPreset === 'compact_72' ? 'selected' : ''}>72% Screen Height (Compact Floating)</option>
-            <option value="balanced_78" ${current.heightPreset === 'balanced_78' ? 'selected' : ''}>78% Screen Height (Balanced)</option>
-            <option value="full" ${current.heightPreset === 'full' ? 'selected' : ''}>Full Screen Height</option>
-            <option value="custom" ${current.heightPreset === 'custom' ? 'selected' : ''}>Custom Dragged Size</option>
-          </select>
-        </div>
-        <div class="field-group">
-          <label>Opacity (${Math.round((current.opacity ?? 1) * 100)}%)</label>
-          <input id="set-opacity" type="range" min="70" max="100" value="${Math.round((current.opacity ?? 1) * 100)}" />
-        </div>
-        <div class="field-group">
-          <label>Font Size (px)</label>
-          <input id="set-font-size" type="number" min="11" max="18" class="field-input" value="${current.fontSize}" />
-        </div>
-        <label class="toggle-row">
-          <span>Launch at system login (minimized to tray)</span>
-          <input id="set-launch-login" type="checkbox" ${current.launchAtLogin ? 'checked' : ''} />
-        </label>
-        <label class="toggle-row">
-          <span>Dim slightly when unfocused</span>
-          <input id="set-dim-blur" type="checkbox" ${current.dimOnBlur ? 'checked' : ''} />
-        </label>
-        <label class="toggle-row">
-          <span>Auto-hide when unfocused</span>
-          <input id="set-auto-hide" type="checkbox" ${current.autoHideOnBlur ? 'checked' : ''} />
-        </label>
-        <label class="toggle-row">
-          <span>Show Git branch &amp; diff glance</span>
-          <input id="set-git-glance" type="checkbox" ${current.showGitGlance ? 'checked' : ''} />
-        </label>
-        <div class="settings-hint">
-          Toggle Ghost: <code>Ctrl+Alt+G</code> · Clipboard Companion: <code>Ctrl+Alt+Q</code> · Model Picker: <code>Ctrl+.</code>
-        </div>
-        <div class="diag-card" style="margin-top:6px;">
+
+        <div class="diag-card">
           <div class="diag-card-top">
             <strong>App &amp; Updates</strong>
             <span id="app-version-badge" class="badge">v...</span>
@@ -138,166 +248,124 @@ export function renderTabbedSettingsDrawer(opts: {
           </div>
         </div>
       `;
-    } else if (activeTab === 'safety') {
+    } else if (activeTab === 'agent') {
       body.innerHTML = `
-        <div class="field-group">
-          <label>Tool Permission Policy</label>
-          <select id="set-perm-policy" class="field-select">
-            <option value="auto_read" ${current.permissionPolicy === 'auto_read' ? 'selected' : ''}>Auto-approve Read-Only (Recommended)</option>
-            <option value="auto_workspace" ${current.permissionPolicy === 'auto_workspace' ? 'selected' : ''}>Auto-approve Workspace Edits &amp; Reads</option>
-            <option value="ask" ${current.permissionPolicy === 'ask' ? 'selected' : ''}>Ask before every tool</option>
-            <option value="yolo" ${current.permissionPolicy === 'yolo' ? 'selected' : ''}>Auto-approve all tools</option>
-          </select>
+        <div class="settings-section-card">
+          <div class="settings-section-title">ACP Harness</div>
+          <div class="field-group">
+            <label>Default ACP Agent</label>
+            <select id="set-harness" class="field-select">
+              ${HARNESS_LIST.map(
+                (h) =>
+                  `<option value="${h.id}" ${h.id === current.harness ? 'selected' : ''}>${escapeHtmlText(h.label)}</option>`,
+              ).join('')}
+            </select>
+          </div>
+          <div class="diag-list" id="diag-list"></div>
         </div>
-        <div class="field-group">
-          <label>Desktop Actions &amp; Computer Use Policy</label>
-          <select id="set-desktop-mode" class="field-select">
-            <option value="auto" ${current.desktopControlMode === 'auto' ? 'selected' : ''}>Auto-run immediately (no delay)</option>
-            <option value="preview_auto" ${current.desktopControlMode === 'preview_auto' ? 'selected' : ''}>Visual Preview + Auto-Run (1.2s Panic Stop)</option>
-            <option value="confirm" ${current.desktopControlMode === 'confirm' ? 'selected' : ''}>Confirm every UI / OS action (Recommended)</option>
-            <option value="off" ${current.desktopControlMode === 'off' ? 'selected' : ''}>Disabled for AI prompts</option>
-          </select>
-        </div>
-        <div class="field-group">
-          <label>Computer Tool Actions (Desktop Automation)</label>
-          <div class="toggle-row" style="margin-top:4px;">
-            <span>Auto-approve Computer &amp; Desktop Actions</span>
-            <input id="set-auto-desktop" type="checkbox" ${current.autoApproveDesktopActions ? 'checked' : ''} />
+
+        <div class="settings-section-card">
+          <div class="settings-section-title" style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+            <span>Computer-Use MCP Integration</span>
+            <span class="badge" style="${current.mcpComputerUseEnabled ? 'color:#4ade80;border-color:rgba(74,222,128,0.4);' : ''}">
+              ${current.mcpComputerUseEnabled ? 'Integrated (ACP Only)' : 'Off'}
+            </span>
           </div>
           <div class="settings-hint">
-            When enabled, computer actions execute automatically. If disabled, a 'Run' button appears for manual approval.
+            Injected per session via ACP <code>mcpServers</code> across all harnesses. Standalone CLI sessions outside Chat Overlay automatically keep this MCP off.
           </div>
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:2px;">
+            <button id="btn-toggle-mcp-now" type="button" class="mini-action-btn ${current.mcpComputerUseEnabled ? 'danger' : 'primary'}">
+              ${current.mcpComputerUseEnabled ? 'Disconnect MCP' : 'Integrate Computer-Use MCP'}
+            </button>
+            <button id="btn-test-mcp-tools" type="button" class="mini-action-btn" ${mcpTesting ? 'disabled' : ''}>
+              ${mcpTesting ? 'Probing MCP Tools...' : 'Test MCP Tools'}
+            </button>
+          </div>
+          <div id="mcp-health-output" class="mcp-health-list"></div>
         </div>
-        <div class="diag-card" style="margin-top:4px;">
-          <div class="diag-card-top">
-            <strong>Desktop Drivers</strong>
-            <span class="badge">${desktopCaps ? escapeHtmlText(desktopCaps.platform) : 'checking...'}</span>
+
+        <div class="settings-section-card">
+          <div class="settings-section-title">Permissions, Desktop Control &amp; Local Revert</div>
+          <div class="field-group">
+            <label>Tool Permission Policy</label>
+            <select id="set-perm-policy" class="field-select">
+              <option value="auto_read" ${current.permissionPolicy === 'auto_read' ? 'selected' : ''}>Auto-approve Read-Only (Recommended)</option>
+              <option value="auto_workspace" ${current.permissionPolicy === 'auto_workspace' ? 'selected' : ''}>Auto-approve Workspace Edits &amp; Reads</option>
+              <option value="ask" ${current.permissionPolicy === 'ask' ? 'selected' : ''}>Ask before every tool</option>
+              <option value="yolo" ${current.permissionPolicy === 'yolo' ? 'selected' : ''}>Auto-approve all tools</option>
+            </select>
           </div>
-          <div class="diag-card-sub">${
+          <div class="field-group">
+            <label>Desktop Control Policy</label>
+            <select id="set-desktop-mode" class="field-select">
+              <option value="confirm" ${current.desktopControlMode === 'confirm' ? 'selected' : ''}>Confirm UI / OS actions (Recommended)</option>
+              <option value="preview_auto" ${current.desktopControlMode === 'preview_auto' ? 'selected' : ''}>Visual Preview + Auto-Run</option>
+              <option value="auto" ${current.desktopControlMode === 'auto' ? 'selected' : ''}>Auto-run immediately</option>
+              <option value="off" ${current.desktopControlMode === 'off' ? 'selected' : ''}>Disabled</option>
+            </select>
+          </div>
+          <label class="toggle-row">
+            <span>Auto-approve quick desktop actions</span>
+            <input id="set-auto-desktop" type="checkbox" ${current.autoApproveDesktopActions ? 'checked' : ''} />
+          </label>
+          <div class="diag-card-sub" style="margin-top:2px;">${
             desktopCaps
-              ? `Input: ${escapeHtmlText(desktopCaps.inputDriver || 'unavailable')} · Theme: ${desktopCaps.themeControl ? 'ready' : 'n/a'} · Audio: ${desktopCaps.audioControl ? 'ready' : 'n/a'}${desktopCaps.notes ? `<br>${escapeHtmlText(desktopCaps.notes)}` : ''}`
-              : 'Detecting OS quick action & input drivers...'
+              ? `Drivers: ${escapeHtmlText(desktopCaps.platform)} · Input: ${escapeHtmlText(desktopCaps.inputDriver || 'unavailable')} · Theme: ${desktopCaps.themeControl ? 'ready' : 'n/a'} · Audio: ${desktopCaps.audioControl ? 'ready' : 'n/a'}${desktopCaps.notes ? ` · ${escapeHtmlText(desktopCaps.notes)}` : ''}`
+              : 'Detecting desktop input drivers...'
           }</div>
-        </div>
-        <div class="field-group">
-          <label>Revert Mode</label>
-          <select id="set-revert-mode" class="field-select">
-            <option value="workspace_and_chat" ${current.revertMode === 'workspace_and_chat' ? 'selected' : ''}>Workspace Files + Chat (Git Checkpoint)</option>
-            <option value="chat_only" ${current.revertMode === 'chat_only' ? 'selected' : ''}>Chat History Only (Leave Files Untouched)</option>
-          </select>
-        </div>
-        <div class="field-group">
-          <label>Session-Trusted Tools</label>
-          <button id="btn-clear-trusted" type="button" class="mini-action-btn">Clear Remembered Tool Approvals</button>
+          <div class="field-group">
+            <label>Local Revert Mode (Git Checkpoint · Client Only)</label>
+            <select id="set-revert-mode" class="field-select">
+              <option value="workspace_and_chat" ${current.revertMode === 'workspace_and_chat' ? 'selected' : ''}>Workspace Files + Local Chat (Git Checkpoint)</option>
+              <option value="chat_only" ${current.revertMode === 'chat_only' ? 'selected' : ''}>Local Chat Only (Leave Files Untouched)</option>
+            </select>
+          </div>
+          <div style="display:flex;justify-content:flex-start;">
+            <button id="btn-clear-trusted" type="button" class="mini-action-btn">Clear Remembered Tool Approvals</button>
+          </div>
         </div>
       `;
+
+      const mcpHealthEl = body.querySelector<HTMLElement>('#mcp-health-output')!;
+      if (mcpHealth) {
+        for (const item of mcpHealth) {
+          const row = document.createElement('div');
+          row.className = 'mcp-health-row';
+          row.innerHTML = `
+            <span style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">
+              <strong>${escapeHtmlText(item.tool)}</strong> · ${escapeHtmlText(item.detail)}
+            </span>
+            <span class="${item.ok ? 'ok' : 'err'}" style="white-space:nowrap;font-weight:500;">
+              ${item.ok ? `OK (${item.latencyMs}ms)` : `FAIL (${item.latencyMs}ms)`}
+            </span>
+          `;
+          mcpHealthEl.appendChild(row);
+        }
+      }
+
+      body.querySelector('#btn-toggle-mcp-now')?.addEventListener('click', async () => {
+        const nextVal = !current.mcpComputerUseEnabled;
+        current = await opts.onUpdateSettings({ mcpComputerUseEnabled: nextVal });
+        render();
+      });
+
+      body.querySelector('#btn-test-mcp-tools')?.addEventListener('click', async () => {
+        mcpTesting = true;
+        render();
+        try {
+          mcpHealth = await window.agentOverlay.testMcpTools();
+        } finally {
+          mcpTesting = false;
+          if (opts.container.isConnected) render();
+        }
+      });
+
       body.querySelector('#btn-clear-trusted')?.addEventListener('click', async (e) => {
         const b = e.currentTarget as HTMLButtonElement;
         await window.agentOverlay.clearSessionAllowedTools();
         b.textContent = 'Cleared ✓';
       });
-    } else if (activeTab === 'vision') {
-      body.innerHTML = `
-        <div class="field-group">
-          <label>Sending Follow-up While Running</label>
-          <select id="set-followup" class="field-select">
-            <option value="queue" ${current.followUpBehavior === 'queue' ? 'selected' : ''}>Queue until current turn finishes (Enter)</option>
-            <option value="steer" ${current.followUpBehavior === 'steer' ? 'selected' : ''}>Steer immediately (Interrupt &amp; redirect)</option>
-          </select>
-        </div>
-        <div class="field-group">
-          <label>Screen Capture Quality</label>
-          <select id="set-shot-quality" class="field-select">
-            <option value="compressed" ${current.screenshotQuality === 'compressed' ? 'selected' : ''}>Fast JPEG (~200KB, max 1600px)</option>
-            <option value="original" ${current.screenshotQuality === 'original' ? 'selected' : ''}>Lossless PNG (Full Retina/4K)</option>
-          </select>
-        </div>
-        <div class="field-group">
-          <label>Speech Input Method &amp; Cloud API</label>
-          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:4px;">
-            <span id="speech-cloud-status" class="field-hint" style="font-size:11.5px;flex:1;min-width:140px;">Checking voice configuration...</span>
-            <button type="button" id="btn-configure-voice-method" class="mini-action-btn">Configure Voice Method...</button>
-          </div>
-          <select id="set-speech-mode" class="field-select" style="margin-top:6px;">
-            <option value="auto" ${current.speechMode === 'auto' ? 'selected' : ''}>Auto (Cloud API first, fallback to Local STT)</option>
-            <option value="local" ${current.speechMode === 'local' ? 'selected' : ''}>Local STT Only (External Server / CLI / Optional Offline)</option>
-            <option value="cloud" ${current.speechMode === 'cloud' ? 'selected' : ''}>Cloud API Only (Gemini / OpenAI Whisper API)</option>
-          </select>
-          <div id="speech-backend-detected" class="field-hint" style="margin-top: 4px; font-size: 11px; opacity: 0.85;">Checking local speech runtime...</div>
-        </div>
-        <div class="field-group">
-          <label>Voice Input Language (Microphone STT)</label>
-          <select id="set-speech-lang" class="field-select">
-            <option value="auto" ${current.speechLanguage === 'auto' ? 'selected' : ''}>Auto-detect (System default)</option>
-            <option value="en-US" ${current.speechLanguage === 'en-US' ? 'selected' : ''}>English (en-US)</option>
-            <option value="es-ES" ${current.speechLanguage === 'es-ES' ? 'selected' : ''}>Spanish (es-ES)</option>
-            <option value="fr-FR" ${current.speechLanguage === 'fr-FR' ? 'selected' : ''}>French (fr-FR)</option>
-            <option value="de-DE" ${current.speechLanguage === 'de-DE' ? 'selected' : ''}>German (de-DE)</option>
-            <option value="it-IT" ${current.speechLanguage === 'it-IT' ? 'selected' : ''}>Italian (it-IT)</option>
-            <option value="pt-BR" ${current.speechLanguage === 'pt-BR' ? 'selected' : ''}>Portuguese (pt-BR)</option>
-            <option value="ja-JP" ${current.speechLanguage === 'ja-JP' ? 'selected' : ''}>Japanese (ja-JP)</option>
-            <option value="ko-KR" ${current.speechLanguage === 'ko-KR' ? 'selected' : ''}>Korean (ko-KR)</option>
-            <option value="zh-CN" ${current.speechLanguage === 'zh-CN' ? 'selected' : ''}>Chinese (zh-CN)</option>
-            <option value="vi-VN" ${current.speechLanguage === 'vi-VN' ? 'selected' : ''}>Tiếng Việt (vi-VN)</option>
-          </select>
-        </div>
-        <div class="field-group">
-          <label>Local STT Server Endpoint (Optional)</label>
-          <input id="set-local-speech-url" type="text" class="field-input" placeholder="http://127.0.0.1:8080/inference or http://127.0.0.1:8000/v1/audio/transcriptions" value="${current.localSpeechUrl || ''}" />
-        </div>
-        <div class="field-group">
-          <label>Local STT CLI Command (Optional)</label>
-          <input id="set-local-speech-cmd" type="text" class="field-input" placeholder="whisper-cli, whisper, sherpa-onnx, or custom script" value="${current.localSpeechCommand || ''}" />
-        </div>
-        <div class="field-group">
-          <label>Offline Whisper Models &amp; Optional Runtime</label>
-          <div id="speech-model-row" style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:4px;">
-            <span id="speech-model-status" class="field-hint" style="font-size:11.5px;flex:1;min-width:140px;">Checking installed voice models...</span>
-            <button type="button" id="btn-setup-local-speech" class="mini-action-btn primary">Manage Models...</button>
-          </div>
-        </div>
-        <label class="toggle-row">
-          <span>Auto-read assistant replies aloud after voice input</span>
-          <input id="set-auto-speak" type="checkbox" ${current.autoSpeakReplies ? 'checked' : ''} />
-        </label>
-        <div class="field-group">
-          <label>Auto-clear Agent Screen Annotations (seconds, 0 = manual)</label>
-          <input id="set-markup-clear" type="number" min="0" max="120" class="field-input" value="${current.markupAutoClearSeconds}" />
-        </div>
-        <div class="field-group">
-          <label>Sleep idle background agent after (minutes, 0 = never)</label>
-          <input id="set-idle-sleep" type="number" min="0" max="180" class="field-input" value="${current.idleSleepMinutes}" />
-        </div>
-        <label class="toggle-row">
-          <span>Subtle audio chime on completion &amp; approvals</span>
-          <input id="set-sound-cues" type="checkbox" ${current.soundCues ? 'checked' : ''} />
-        </label>
-        <label class="toggle-row">
-          <span>Flash taskbar icon when approval needed</span>
-          <input id="set-flash-attn" type="checkbox" ${current.flashOnAttention ? 'checked' : ''} />
-        </label>
-        <label class="toggle-row">
-          <span>Desktop notification when done in background</span>
-          <input id="set-bg-notify" type="checkbox" ${current.backgroundNotifications ? 'checked' : ''} />
-        </label>
-        <label class="toggle-row">
-          <span>Always attach live @screen with prompts</span>
-          <input id="set-pin-screen" type="checkbox" ${current.pinLiveScreen ? 'checked' : ''} />
-        </label>
-      `;
-    } else {
-      body.innerHTML = `
-        <div class="field-group">
-          <label>Default ACP Agent</label>
-          <select id="set-harness" class="field-select">
-            ${HARNESS_LIST.map(
-              (h) =>
-                `<option value="${h.id}" ${h.id === current.harness ? 'selected' : ''}>${escapeHtmlText(h.label)}</option>`,
-            ).join('')}
-          </select>
-        </div>
-        <div class="diag-list" id="diag-list"></div>
-      `;
 
       const diagList = body.querySelector<HTMLElement>('#diag-list')!;
       if (diagnosticsLoading) {
@@ -320,14 +388,7 @@ export function renderTabbedSettingsDrawer(opts: {
           : d.installed || d.viaRunner
             ? 'warming'
             : 'error';
-        const dotTitle = testState
-          ? testState.ok
-            ? `ACP Verified (${testState.latencyMs}ms)`
-            : `ACP Failed: ${testState.message}`
-          : d.installed
-            ? 'Installed (ACP unverified - click Test ACP)'
-            : 'Not installed';
-        left.innerHTML = `<span class="harness-dot ${dotCls}" title="${escapeHtmlText(dotTitle)}" style="display:inline-block;margin-right:6px;"></span><strong>${escapeHtmlText(d.label)}</strong>`;
+        left.innerHTML = `<span class="harness-dot ${dotCls}" style="display:inline-block;margin-right:6px;"></span><strong>${escapeHtmlText(d.label)}</strong>`;
 
         const btns = document.createElement('div');
         btns.style.cssText = 'display:inline-flex;align-items:center;gap:5px;';
@@ -335,7 +396,13 @@ export function renderTabbedSettingsDrawer(opts: {
         const pingBtn = document.createElement('button');
         pingBtn.type = 'button';
         pingBtn.className = 'mini-action-btn';
-        pingBtn.textContent = testState ? (testState.ok ? `OK ${testState.latencyMs}ms` : 'Failed') : d.installed || d.viaRunner ? 'Test ACP' : 'Missing';
+        pingBtn.textContent = testState
+          ? testState.ok
+            ? `OK ${testState.latencyMs}ms`
+            : 'Failed'
+          : d.installed || d.viaRunner
+            ? 'Test ACP'
+            : 'Missing';
         pingBtn.disabled = !d.installed && !d.viaRunner;
 
         const detail = document.createElement('div');
@@ -345,7 +412,7 @@ export function renderTabbedSettingsDrawer(opts: {
             ? `${testState.message || 'Ready'} · ${testState.latencyMs}ms`
             : testState.message || 'ACP handshake failed'
           : d.installed
-            ? `${d.resolvedPath}${d.version ? ` (${d.version})` : ''} · Click 'Test ACP' to verify server`
+            ? `${d.resolvedPath}${d.version ? ` (${d.version})` : ''}`
             : d.viaRunner
               ? `Auto-run via ${d.resolvedPath}`
               : `${d.resolvedPath} not found on PATH`;
@@ -353,8 +420,6 @@ export function renderTabbedSettingsDrawer(opts: {
         pingBtn.addEventListener('click', async () => {
           pingBtn.disabled = true;
           pingBtn.textContent = 'Testing...';
-          const dotEl = left.querySelector<HTMLElement>('.harness-dot');
-          if (dotEl) dotEl.className = 'harness-dot warming';
           const res = await window.agentOverlay.testHarness(d.id);
           harnessAcpState.set(d.id, {
             tested: true,
@@ -362,18 +427,7 @@ export function renderTabbedSettingsDrawer(opts: {
             latencyMs: res.latencyMs,
             message: res.message,
           });
-          pingBtn.disabled = false;
-          pingBtn.textContent = res.ok ? `OK ${res.latencyMs}ms` : 'Failed';
-          if (dotEl) {
-            dotEl.className = `harness-dot ${res.ok ? 'ready' : 'error'}`;
-            dotEl.setAttribute(
-              'title',
-              res.ok ? `ACP Verified (${res.latencyMs}ms)` : `ACP Failed: ${res.message}`,
-            );
-          }
-          detail.textContent = res.ok
-            ? `${res.message} · ${res.latencyMs}ms`
-            : res.message;
+          render();
         });
 
         if (!d.installed && (d.npmPackage || d.standaloneInstaller)) {
@@ -391,7 +445,7 @@ export function renderTabbedSettingsDrawer(opts: {
               render();
             } else {
               installBtn.disabled = false;
-              installBtn.textContent = 'Retry Install';
+              installBtn.textContent = 'Retry';
             }
           });
           btns.appendChild(installBtn);
@@ -402,10 +456,170 @@ export function renderTabbedSettingsDrawer(opts: {
         card.append(top, detail);
         diagList.appendChild(card);
       }
+    } else if (activeTab === 'voice') {
+      const providers = speechStatus?.cloudProviders;
+      const cloudReadyList = providers
+        ? [
+            providers.gemini ? 'Gemini' : '',
+            providers.openai ? 'OpenAI' : '',
+            providers.groq ? 'Groq' : '',
+            providers.dashscope ? 'DashScope/Qwen' : '',
+          ].filter(Boolean)
+        : [];
+      const activeEntry = speechStatus?.models?.find((m) => m.active);
+      body.innerHTML = `
+        <div class="settings-section-card">
+          <div class="settings-section-title">Speech Routing &amp; Language</div>
+          <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">
+            <div class="field-group">
+              <label>Recognition Mode</label>
+              <select id="set-speech-mode" class="field-select">
+                <option value="auto" ${current.speechMode === 'auto' ? 'selected' : ''}>Auto (Cloud → Local)</option>
+                <option value="local" ${current.speechMode === 'local' ? 'selected' : ''}>Local ASR Only</option>
+                <option value="cloud" ${current.speechMode === 'cloud' ? 'selected' : ''}>Cloud API Only</option>
+              </select>
+            </div>
+            <div class="field-group">
+              <label>Language Hint</label>
+              <select id="set-speech-lang" class="field-select">
+                <option value="auto" ${current.speechLanguage === 'auto' ? 'selected' : ''}>Auto-detect</option>
+                <option value="en-US" ${current.speechLanguage === 'en-US' ? 'selected' : ''}>English (en-US)</option>
+                <option value="vi-VN" ${current.speechLanguage === 'vi-VN' ? 'selected' : ''}>Vietnamese (vi-VN)</option>
+                <option value="zh-CN" ${current.speechLanguage === 'zh-CN' ? 'selected' : ''}>Chinese (zh-CN)</option>
+                <option value="ja-JP" ${current.speechLanguage === 'ja-JP' ? 'selected' : ''}>Japanese (ja-JP)</option>
+                <option value="ko-KR" ${current.speechLanguage === 'ko-KR' ? 'selected' : ''}>Korean (ko-KR)</option>
+                <option value="es-ES" ${current.speechLanguage === 'es-ES' ? 'selected' : ''}>Spanish (es-ES)</option>
+                <option value="fr-FR" ${current.speechLanguage === 'fr-FR' ? 'selected' : ''}>French (fr-FR)</option>
+                <option value="de-DE" ${current.speechLanguage === 'de-DE' ? 'selected' : ''}>German (de-DE)</option>
+                <option value="pt-BR" ${current.speechLanguage === 'pt-BR' ? 'selected' : ''}>Portuguese (pt-BR)</option>
+              </select>
+            </div>
+          </div>
+          <label class="toggle-row">
+            <span>Read assistant replies aloud after voice prompts</span>
+            <input id="set-auto-speak" type="checkbox" ${current.autoSpeakReplies ? 'checked' : ''} />
+          </label>
+        </div>
+
+        <div class="settings-section-card">
+          <div class="settings-section-title">Cloud Speech Providers (Zero Local Storage)</div>
+          <div class="field-hint" style="font-size:11.5px;">
+            Active keys: <strong>${cloudReadyList.length ? cloudReadyList.join(', ') : 'None configured'}</strong>
+          </div>
+          <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
+            <select id="set-cloud-provider" class="field-select" style="width:auto;min-width:140px;">
+              <option value="gemini">Google Gemini</option>
+              <option value="openai">OpenAI Whisper</option>
+              <option value="groq">Groq Whisper Turbo</option>
+              <option value="dashscope">Qwen / DashScope ASR</option>
+            </select>
+            <input id="set-cloud-key" type="password" class="field-input" style="flex:1;min-width:140px;" placeholder="Paste API key..." />
+            <button id="btn-save-cloud-key" type="button" class="mini-action-btn primary">Save Key</button>
+            <button id="btn-clear-cloud-key" type="button" class="mini-action-btn danger">Clear</button>
+          </div>
+          <div id="voice-cloud-msg" class="field-hint" style="font-size:11px;min-height:12px;"></div>
+        </div>
+
+        <div class="settings-section-card">
+          <div class="settings-section-title">Local Inference Engines &amp; Models</div>
+          <div class="diag-card-sub">
+            whisper.cpp: <strong>${speechStatus?.runtimes?.whisperCpp?.installed ? 'Installed' : 'On demand'}</strong> ·
+            sherpa-onnx: <strong>${speechStatus?.runtimes?.sherpaOnnx?.installed ? 'Installed' : 'On demand'}</strong>
+          </div>
+          <div class="diag-card-sub">
+            Active model: <strong>${activeEntry ? escapeHtmlText(activeEntry.label) : 'None downloaded'}</strong>
+            ${speechStatus?.installedModels?.length ? ` (${speechStatus.installedModels.length} ready)` : ''}
+          </div>
+          <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:2px;">
+            <button id="btn-setup-local-speech" type="button" class="mini-action-btn primary">Manage Engines &amp; Models...</button>
+            <button id="btn-open-voice-picker" type="button" class="mini-action-btn">Full Voice Wizard...</button>
+          </div>
+        </div>
+
+        <div class="settings-section-card">
+          <div class="settings-section-title">Custom Local Server / CLI (Optional)</div>
+          <div class="field-group">
+            <label>HTTP Server Endpoint</label>
+            <input id="set-local-speech-url" type="text" class="field-input" placeholder="http://127.0.0.1:8080/inference" value="${escapeHtmlText(current.localSpeechUrl || '')}" />
+          </div>
+          <div class="field-group">
+            <label>CLI Command Template</label>
+            <input id="set-local-speech-cmd" type="text" class="field-input" placeholder="whisper-cli -f {file}" value="${escapeHtmlText(current.localSpeechCommand || '')}" />
+          </div>
+        </div>
+      `;
+
+      const msgEl = body.querySelector<HTMLElement>('#voice-cloud-msg')!;
+      const provSel = body.querySelector<HTMLSelectElement>('#set-cloud-provider')!;
+      const keyInp = body.querySelector<HTMLInputElement>('#set-cloud-key')!;
+      body.querySelector('#btn-save-cloud-key')?.addEventListener('click', async () => {
+        const res = await window.agentOverlay.saveCloudSpeechKey(
+          provSel.value as CloudSpeechProvider,
+          keyInp.value,
+        );
+        if (!res.ok) {
+          msgEl.textContent = res.error || 'Failed to save key';
+          msgEl.style.color = '#f87171';
+          return;
+        }
+        keyInp.value = '';
+        speechStatus = await window.agentOverlay.getSpeechStatus();
+        render();
+      });
+      body.querySelector('#btn-clear-cloud-key')?.addEventListener('click', async () => {
+        await window.agentOverlay.clearCloudSpeechKey(provSel.value as CloudSpeechProvider);
+        speechStatus = await window.agentOverlay.getSpeechStatus();
+        render();
+      });
+      body.querySelector('#btn-setup-local-speech')?.addEventListener('click', () => {
+        opts.onClose();
+        window.dispatchEvent(new CustomEvent('chat-overlay:open-voice-setup'));
+      });
+      body.querySelector('#btn-open-voice-picker')?.addEventListener('click', () => {
+        opts.onClose();
+        window.dispatchEvent(new CustomEvent('chat-overlay:open-voice-picker'));
+      });
+    } else {
+      body.innerHTML = `
+        <div class="settings-section-card">
+          <div class="settings-section-title">Overlay-Only Shortcuts (Active When Chat Focused)</div>
+          <div class="shortcut-grid">
+            <div class="shortcut-row"><span>Voice Input (Mic Start / Stop)</span><code>Alt+M / Ctrl+Shift+M</code></div>
+            <div class="shortcut-row"><span>New Conversation</span><code>Ctrl+N</code></div>
+            <div class="shortcut-row"><span>Conversation History</span><code>Ctrl+H</code></div>
+            <div class="shortcut-row"><span>Open / Close Settings</span><code>Ctrl+,</code></div>
+            <div class="shortcut-row"><span>Model Picker</span><code>Ctrl+.</code></div>
+            <div class="shortcut-row"><span>Cycle Verbose Output</span><code>Ctrl+Shift+V</code></div>
+            <div class="shortcut-row"><span>Focus Composer</span><code>Ctrl+L</code></div>
+            <div class="shortcut-row"><span>Paste Clipboard Image</span><code>Ctrl+V</code></div>
+            <div class="shortcut-row"><span>Local Undo / Redo Revert</span><code>Ctrl+Shift+Z / Y</code></div>
+            <div class="shortcut-row"><span>Cancel Mic / Stop Stream / Hide</span><code>Esc</code></div>
+          </div>
+        </div>
+        <div class="settings-section-card">
+          <div class="settings-section-title">System Global Shortcuts</div>
+          <div class="shortcut-grid">
+            <div class="shortcut-row"><span>Show / Hide Overlay</span><code>${escapeHtmlText(current.shortcut)}</code></div>
+            <div class="shortcut-row"><span>Backup Overlay Toggle</span><code>${escapeHtmlText(current.backupShortcut)}</code></div>
+            <div class="shortcut-row"><span>Toggle Ghost Click-Through</span><code>${escapeHtmlText(current.ghostShortcut)}</code></div>
+            <div class="shortcut-row"><span>Clipboard Companion</span><code>${escapeHtmlText(current.quickClipboardShortcut)}</code></div>
+            <div class="shortcut-row"><span>Desktop Panic Stop</span><code>${escapeHtmlText(current.panicShortcut)}</code></div>
+          </div>
+        </div>
+      `;
     }
 
     const footer = document.createElement('div');
     footer.className = 'settings-footer';
+    const saveStatus = document.createElement('span');
+    saveStatus.id = 'settings-save-status';
+    saveStatus.className = 'diag-card-sub';
+    saveStatus.style.cssText = 'margin:0;flex:1;';
+    saveStatus.textContent = 'Changes apply immediately';
+
+    const footerActions = document.createElement('div');
+    footerActions.style.cssText = 'display:flex;align-items:center;gap:8px;';
+
     const snapBtn = document.createElement('button');
     snapBtn.type = 'button';
     snapBtn.className = 'mini-action-btn';
@@ -417,65 +631,130 @@ export function renderTabbedSettingsDrawer(opts: {
       );
     });
 
-    const saveBtn = document.createElement('button');
-    saveBtn.type = 'button';
-    saveBtn.className = 'perm-btn primary';
-    saveBtn.textContent = 'Save & Apply';
-    saveBtn.addEventListener('click', async () => {
-      const patch: Partial<AppSettings> = {};
-      if (activeTab === 'overlay') {
-        patch.edge = (body.querySelector('#set-edge') as HTMLSelectElement).value as 'left' | 'right';
-        patch.widthPreset = (body.querySelector('#set-width-preset') as HTMLSelectElement).value as WidthPreset;
-        patch.heightPreset = (body.querySelector('#set-height-preset') as HTMLSelectElement).value as HeightPreset;
-        patch.opacity = Number((body.querySelector('#set-opacity') as HTMLInputElement).value) / 100;
-        patch.fontSize = Math.min(18, Math.max(11, Number((body.querySelector('#set-font-size') as HTMLInputElement).value) || 13));
-        patch.launchAtLogin = (body.querySelector('#set-launch-login') as HTMLInputElement).checked;
-        patch.dimOnBlur = (body.querySelector('#set-dim-blur') as HTMLInputElement).checked;
-        patch.autoHideOnBlur = (body.querySelector('#set-auto-hide') as HTMLInputElement).checked;
-        patch.showGitGlance = (body.querySelector('#set-git-glance') as HTMLInputElement).checked;
-      } else if (activeTab === 'safety') {
-        patch.permissionPolicy = (body.querySelector('#set-perm-policy') as HTMLSelectElement).value as PermissionPolicy;
-        patch.desktopControlMode = (body.querySelector('#set-desktop-mode') as HTMLSelectElement).value as DesktopControlMode;
-        patch.autoApprovePermissions = patch.permissionPolicy === 'yolo';
-        patch.autoApproveDesktopActions = Boolean((body.querySelector('#set-auto-desktop') as HTMLInputElement)?.checked);
-        patch.revertMode = (body.querySelector('#set-revert-mode') as HTMLSelectElement).value as RevertMode;
-      } else if (activeTab === 'vision') {
-        patch.followUpBehavior = (body.querySelector('#set-followup') as HTMLSelectElement).value as FollowUpBehavior;
-        patch.screenshotQuality = (body.querySelector('#set-shot-quality') as HTMLSelectElement).value as ScreenshotQuality;
-        patch.speechMode = ((body.querySelector('#set-speech-mode') as HTMLSelectElement)?.value as any) || 'auto';
-        patch.speechLanguage = (body.querySelector('#set-speech-lang') as HTMLSelectElement)?.value || 'auto';
-        patch.localSpeechUrl = (body.querySelector('#set-local-speech-url') as HTMLInputElement)?.value?.trim() || '';
-        patch.localSpeechCommand = (body.querySelector('#set-local-speech-cmd') as HTMLInputElement)?.value?.trim() || '';
-        patch.autoSpeakReplies = Boolean((body.querySelector('#set-auto-speak') as HTMLInputElement)?.checked);
-        patch.markupAutoClearSeconds = Math.max(0, Number((body.querySelector('#set-markup-clear') as HTMLInputElement).value) || 0);
-        patch.idleSleepMinutes = Math.max(0, Number((body.querySelector('#set-idle-sleep') as HTMLInputElement).value) || 0);
-        patch.soundCues = (body.querySelector('#set-sound-cues') as HTMLInputElement).checked;
-        patch.flashOnAttention = (body.querySelector('#set-flash-attn') as HTMLInputElement).checked;
-        patch.backgroundNotifications = (body.querySelector('#set-bg-notify') as HTMLInputElement).checked;
-        patch.pinLiveScreen = (body.querySelector('#set-pin-screen') as HTMLInputElement).checked;
-      } else {
-        patch.harness = (body.querySelector('#set-harness') as HTMLSelectElement).value as HarnessKind;
-      }
-      current = await opts.onUpdateSettings(patch);
+    const doneBtn = document.createElement('button');
+    doneBtn.type = 'button';
+    doneBtn.className = 'perm-btn primary';
+    doneBtn.textContent = 'Done';
+    doneBtn.addEventListener('click', async () => {
+      await flushDebouncedPatch();
       opts.onClose();
     });
 
-    footer.append(snapBtn, saveBtn);
+    footerActions.append(snapBtn, doneBtn);
+    footer.append(saveStatus, footerActions);
     opts.container.append(tabsBar, body, footer);
 
-    const browseBtn = body.querySelector('#btn-browse-workspace');
-    browseBtn?.addEventListener('click', async () => {
-      const chosen = await window.agentOverlay.pickWorkspaceFolder();
-      if (chosen) {
-        current.workspaceDir = chosen;
-        const input = body.querySelector('#set-workspace-dir') as HTMLInputElement;
-        if (input) input.value = chosen;
-        current = await opts.onUpdateSettings({ workspaceDir: chosen });
-        render();
-      }
-    });
+    if (activeTab === 'general') {
+      const bindSelect = <K extends keyof AppSettings>(sel: string, key: K) => {
+        body.querySelector<HTMLSelectElement>(sel)?.addEventListener('change', (e) => {
+          const val = (e.currentTarget as HTMLSelectElement).value as AppSettings[K];
+          void commitPatch({ [key]: val } as Partial<AppSettings>);
+        });
+      };
+      const bindCheck = <K extends keyof AppSettings>(sel: string, key: K) => {
+        body.querySelector<HTMLInputElement>(sel)?.addEventListener('change', (e) => {
+          const checked = (e.currentTarget as HTMLInputElement).checked as AppSettings[K];
+          void commitPatch({ [key]: checked } as Partial<AppSettings>);
+        });
+      };
 
-    if (activeTab === 'overlay') {
+      bindSelect('#set-verbose-output', 'verboseOutput');
+      bindSelect('#set-followup', 'followUpBehavior');
+      bindSelect('#set-shot-quality', 'screenshotQuality');
+      bindSelect('#set-edge', 'edge');
+      bindSelect('#set-width-preset', 'widthPreset');
+      bindSelect('#set-height-preset', 'heightPreset');
+      bindCheck('#set-git-glance', 'showGitGlance');
+      bindCheck('#set-dim-blur', 'dimOnBlur');
+      bindCheck('#set-auto-hide', 'autoHideOnBlur');
+      bindCheck('#set-pin-screen', 'pinLiveScreen');
+      bindCheck('#set-launch-login', 'launchAtLogin');
+      bindCheck('#set-sound-cues', 'soundCues');
+      bindCheck('#set-flash-attn', 'flashOnAttention');
+      bindCheck('#set-bg-notify', 'backgroundNotifications');
+
+      const opacityInput = body.querySelector<HTMLInputElement>('#set-opacity');
+      const opacityLabel = body.querySelector<HTMLElement>('#set-opacity-label');
+      opacityInput?.addEventListener('input', () => {
+        const pct = Number(opacityInput.value) || 100;
+        if (opacityLabel) opacityLabel.textContent = `Opacity (${pct}%)`;
+        scheduleDebouncedPatch({ opacity: pct / 100 });
+      });
+
+      const fontInput = body.querySelector<HTMLInputElement>('#set-font-size');
+      fontInput?.addEventListener('input', () => {
+        const px = Math.min(18, Math.max(11, Number(fontInput.value) || 13));
+        scheduleDebouncedPatch({ fontSize: px });
+      });
+
+      const idleInput = body.querySelector<HTMLInputElement>('#set-idle-sleep');
+      idleInput?.addEventListener('input', () => {
+        const mins = Math.max(0, Number(idleInput.value) || 0);
+        scheduleDebouncedPatch({ idleSleepMinutes: mins });
+      });
+
+      const markupInput = body.querySelector<HTMLInputElement>('#set-markup-clear');
+      markupInput?.addEventListener('input', () => {
+        const secs = Math.max(0, Number(markupInput.value) || 0);
+        scheduleDebouncedPatch({ markupAutoClearSeconds: secs });
+      });
+    } else if (activeTab === 'agent') {
+      body.querySelector<HTMLSelectElement>('#set-harness')?.addEventListener('change', (e) => {
+        void commitPatch({ harness: (e.currentTarget as HTMLSelectElement).value as HarnessKind });
+      });
+      body.querySelector<HTMLSelectElement>('#set-perm-policy')?.addEventListener('change', (e) => {
+        const policy = (e.currentTarget as HTMLSelectElement).value as PermissionPolicy;
+        void commitPatch({ permissionPolicy: policy, autoApprovePermissions: policy === 'yolo' });
+      });
+      body.querySelector<HTMLSelectElement>('#set-desktop-mode')?.addEventListener('change', (e) => {
+        void commitPatch({
+          desktopControlMode: (e.currentTarget as HTMLSelectElement).value as DesktopControlMode,
+        });
+      });
+      body.querySelector<HTMLInputElement>('#set-auto-desktop')?.addEventListener('change', (e) => {
+        void commitPatch({
+          autoApproveDesktopActions: (e.currentTarget as HTMLInputElement).checked,
+        });
+      });
+      body.querySelector<HTMLSelectElement>('#set-revert-mode')?.addEventListener('change', (e) => {
+        void commitPatch({ revertMode: (e.currentTarget as HTMLSelectElement).value as RevertMode });
+      });
+    } else if (activeTab === 'voice') {
+      body.querySelector<HTMLSelectElement>('#set-speech-mode')?.addEventListener('change', (e) => {
+        void commitPatch({
+          speechMode: ((e.currentTarget as HTMLSelectElement).value as AppSettings['speechMode']) || 'auto',
+        });
+      });
+      body.querySelector<HTMLSelectElement>('#set-speech-lang')?.addEventListener('change', (e) => {
+        void commitPatch({ speechLanguage: (e.currentTarget as HTMLSelectElement).value || 'auto' });
+      });
+      body.querySelector<HTMLInputElement>('#set-auto-speak')?.addEventListener('change', (e) => {
+        void commitPatch({ autoSpeakReplies: (e.currentTarget as HTMLInputElement).checked });
+      });
+      body.querySelector<HTMLInputElement>('#set-local-speech-url')?.addEventListener('input', (e) => {
+        scheduleDebouncedPatch({
+          localSpeechUrl: (e.currentTarget as HTMLInputElement).value.trim(),
+        });
+      });
+      body.querySelector<HTMLInputElement>('#set-local-speech-cmd')?.addEventListener('input', (e) => {
+        scheduleDebouncedPatch({
+          localSpeechCommand: (e.currentTarget as HTMLInputElement).value.trim(),
+        });
+      });
+    }
+
+    if (activeTab === 'general') {
+      body.querySelector('#btn-browse-workspace')?.addEventListener('click', async () => {
+        const chosen = await window.agentOverlay.pickWorkspaceFolder();
+        if (chosen) {
+          current.workspaceDir = chosen;
+          const input = body.querySelector('#set-workspace-dir') as HTMLInputElement;
+          if (input) input.value = chosen;
+          current = await opts.onUpdateSettings({ workspaceDir: chosen });
+          render();
+        }
+      });
+
       const verBadge = body.querySelector<HTMLElement>('#app-version-badge');
       const updStatusEl = body.querySelector<HTMLElement>('#app-update-status');
       const checkBtn = body.querySelector<HTMLButtonElement>('#btn-check-updates');
@@ -541,59 +820,6 @@ export function renderTabbedSettingsDrawer(opts: {
         }
       });
     }
-
-    if (activeTab === 'vision' && window.agentOverlay?.detectSpeechBackends) {
-      window.agentOverlay
-        .detectSpeechBackends()
-        .then((backend) => {
-          const el = body.querySelector('#speech-backend-detected');
-          if (el) {
-            if (backend.available) {
-              el.textContent = `Local engine detected: ${backend.engine}${backend.target ? ` (${backend.target})` : ''}`;
-              (el as HTMLElement).style.color = '#4ec9b0';
-            } else {
-              el.textContent = 'Optional local runtime not installed (Cloud API or external server/CLI can be used instead).';
-              (el as HTMLElement).style.color = 'var(--text-muted)';
-            }
-          }
-        })
-        .catch(() => {});
-
-      const cloudStatusEl = body.querySelector<HTMLElement>('#speech-cloud-status');
-      const cfgVoiceBtn = body.querySelector<HTMLButtonElement>('#btn-configure-voice-method');
-      const statusEl = body.querySelector<HTMLElement>('#speech-model-status');
-      const setupBtn = body.querySelector<HTMLButtonElement>('#btn-setup-local-speech');
-
-      window.agentOverlay.getSpeechStatus?.().then((st) => {
-        if (cloudStatusEl) {
-          const providers = [
-            st.cloudProviders?.gemini ? 'Gemini' : '',
-            st.cloudProviders?.openai ? 'OpenAI' : '',
-          ].filter(Boolean);
-          cloudStatusEl.textContent = providers.length > 0
-            ? `Cloud API ready (${providers.join(', ')})`
-            : 'Cloud API: Not configured';
-        }
-        if (statusEl) {
-          if (st.installedModels.length > 0) {
-            const activeEntry = st.models?.find((m) => m.active);
-            const activeLabel = activeEntry ? activeEntry.label : st.installedModels[0];
-            statusEl.textContent = `Active: ${activeLabel} (${st.installedModels.length} installed)`;
-          } else {
-            statusEl.textContent = 'No offline model downloaded yet.';
-          }
-        }
-      }).catch(() => {});
-
-      cfgVoiceBtn?.addEventListener('click', () => {
-        opts.onClose();
-        window.dispatchEvent(new CustomEvent('chat-overlay:open-voice-picker'));
-      });
-      setupBtn?.addEventListener('click', () => {
-        opts.onClose();
-        window.dispatchEvent(new CustomEvent('chat-overlay:open-voice-setup'));
-      });
-    }
   };
 
   render();
@@ -602,9 +828,7 @@ export function renderTabbedSettingsDrawer(opts: {
     .then((res) => {
       diagnostics = res;
       diagnosticsLoading = false;
-      if (activeTab === 'harnesses' && opts.container.isConnected) {
-        render();
-      }
+      if (activeTab === 'agent' && opts.container.isConnected) render();
       if (current.harness) {
         void window.agentOverlay.testHarness(current.harness).then((testRes) => {
           harnessAcpState.set(current.harness, {
@@ -613,9 +837,7 @@ export function renderTabbedSettingsDrawer(opts: {
             latencyMs: testRes.latencyMs,
             message: testRes.message,
           });
-          if (activeTab === 'harnesses' && opts.container.isConnected) {
-            render();
-          }
+          if (activeTab === 'agent' && opts.container.isConnected) render();
         });
       }
     })
@@ -626,9 +848,14 @@ export function renderTabbedSettingsDrawer(opts: {
     .getDesktopCapabilities()
     .then((caps) => {
       desktopCaps = caps;
-      if (activeTab === 'safety' && opts.container.isConnected) {
-        render();
-      }
+      if (activeTab === 'agent' && opts.container.isConnected) render();
+    })
+    .catch(() => {});
+  void window.agentOverlay
+    .getSpeechStatus?.()
+    .then((st) => {
+      speechStatus = st;
+      if (activeTab === 'voice' && opts.container.isConnected) render();
     })
     .catch(() => {});
 }

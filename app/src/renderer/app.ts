@@ -2,17 +2,20 @@ import { HARNESS_LIST } from '../shared/types';
 import type {
   AppSettings,
   ChatAttachment,
+  CloudSpeechProvider,
   DesktopAction,
   ElicitationProperty,
   GitGlance,
   HarnessKind,
   SavedSession,
   SessionCatalog,
+  SpeechEngineKind,
   SpeechModelEntry,
   SpeechStatus,
   StoredTurn,
   StreamEvent,
   TurnMetrics,
+  VerboseOutputMode,
 } from '../shared/types';
 import {
   expandSlashTemplate,
@@ -82,6 +85,9 @@ const popoverLayer = document.getElementById('popover-layer')!;
 const popovers = new PopoverController(popoverLayer);
 
 const attachmentsRow = document.getElementById('attachments-row')!;
+const liveVoicePreviewEl = document.getElementById('live-voice-preview')!;
+const liveVoiceCommittedEl = document.getElementById('live-voice-committed')!;
+const liveVoiceInterimEl = document.getElementById('live-voice-interim')!;
 const composerInput = document.getElementById('composer-input') as HTMLTextAreaElement;
 const composerCard = document.getElementById('composer-card')!;
 
@@ -166,6 +172,9 @@ let needsContextReplay = false;
 let pendingAttachments: ChatAttachment[] = [];
 let noticeTimer: number | null = null;
 let isStreaming = false;
+let isCancelling = false;
+let cancelFailsafeTimer: number | null = null;
+let overlayVisible = !document.hidden;
 let followBottom = true;
 let userScrollIntentUntil = 0;
 let statusStartedAt = 0;
@@ -360,11 +369,11 @@ function updateUndoRedoButtons(): void {
   btnRedoChat.disabled = isStreaming || redoStack.length === 0;
   btnUndoChat.title =
     undoStack.length > 0
-      ? `Undo Revert (${undoStack.length} saved)`
-      : 'Nothing to undo';
+      ? `Local Undo Revert (${undoStack.length} saved · Git checkpoint)`
+      : 'Nothing to undo locally';
   btnRedoChat.title =
     redoStack.length > 0
-      ? `Redo Revert (${redoStack.length} saved)`
+      ? `Local Redo Revert (${redoStack.length} saved)`
       : 'Nothing to redo';
 }
 
@@ -456,12 +465,19 @@ function renderQueuedBanner(): void {
   queuedPreviewEl.textContent = queuedFollowUp.text || '(attached context)';
 }
 
+function applyVerboseModeClass(): void {
+  const mode: VerboseOutputMode = settings?.verboseOutput || 'all';
+  messagesView.classList.toggle('verbose-hide-thinking', mode === 'hide_thinking');
+  messagesView.classList.toggle('verbose-answer-only', mode === 'answer_only');
+}
+
 function renderHeaderAndPickers(): void {
   if (settings) {
     const activeDir = currentSessionWorkspaceDir || settings.workspaceDir;
     workspaceNameEl.textContent = basename(activeDir);
     btnPinScreen.classList.toggle('active', settings.pinLiveScreen);
     document.documentElement.style.setProperty('--font-size', `${settings.fontSize}px`);
+    applyVerboseModeClass();
     renderRevertModeControl();
   }
   updateUndoRedoButtons();
@@ -523,7 +539,12 @@ function renderHeaderAndPickers(): void {
 function updateSendButton(): void {
   const hasDraft = Boolean(composerInput.value.trim() || pendingAttachments.length > 0);
   if (isStreaming) {
-    if (hasDraft) {
+    if (isCancelling) {
+      btnSend.classList.remove('queue');
+      btnSend.classList.add('stop');
+      btnSend.title = 'Stopping... Click again to force reset';
+      sendIcon.className = 'codicon codicon-loading codicon-modifier-spin';
+    } else if (hasDraft) {
       btnSend.classList.remove('stop');
       btnSend.classList.add('queue');
       btnSend.title =
@@ -1187,9 +1208,15 @@ function buildTurnDom(turn: StoredTurn, streamingNow: boolean): ActiveTurnRefs {
   const defaultMarkdownEl = document.createElement('div');
   defaultMarkdownEl.className = 'assistant-markdown';
 
-  // Shimmer skeleton shown until first text arrives
+  // Shimmer skeleton shown until first text, thinking, or tool output arrives
+  const hasTurnContent = Boolean(
+    turn.assistantMarkdown ||
+      turn.thinkingText ||
+      (turn.segments && turn.segments.length > 0) ||
+      turn.tools.length > 0,
+  );
   const skeletonEl = document.createElement('div');
-  skeletonEl.className = `thinking-skeleton${streamingNow && !turn.assistantMarkdown ? '' : ' hidden'}`;
+  skeletonEl.className = `thinking-skeleton${streamingNow && !hasTurnContent ? '' : ' hidden'}`;
   skeletonEl.innerHTML = `
     <div class="skeleton-line" style="width: 78%"></div>
     <div class="skeleton-line" style="width: 92%"></div>
@@ -1427,7 +1454,7 @@ function scheduleMarkdownUpdate(ref: ActiveTurnRefs): void {
     ref.markdownEl.innerHTML = renderMarkdownHtml(ref.turn.assistantMarkdown);
     void hydrateRenderedMarkdown(ref.markdownEl, true).then(() => scrollToBottomIfPinned());
     scrollToBottomIfPinned();
-  }, 60);
+  }, 32);
 }
 
 function scheduleMarkdownUpdateForSegment(
@@ -1441,7 +1468,7 @@ function scheduleMarkdownUpdateForSegment(
     seg.element.innerHTML = renderMarkdownHtml(seg.markdownRaw || '');
     void hydrateRenderedMarkdown(seg.element, true).then(() => scrollToBottomIfPinned());
     scrollToBottomIfPinned();
-  }, 60);
+  }, 32);
 }
 
 async function resolveInlineMentionsToAttachments(text: string): Promise<void> {
@@ -1474,6 +1501,54 @@ async function resolveInlineMentionsToAttachments(text: string): Promise<void> {
   }
 }
 
+function forceResetStreamingState(label = 'Cancelled'): void {
+  if (cancelFailsafeTimer !== null) {
+    window.clearTimeout(cancelFailsafeTimer);
+    cancelFailsafeTimer = null;
+  }
+  isCancelling = false;
+  isStreaming = false;
+  if (activeTurn) {
+    if (activeTurn.renderScheduled !== null) {
+      window.clearTimeout(activeTurn.renderScheduled);
+      activeTurn.renderScheduled = null;
+    }
+    activeTurn.workingBadge.classList.add('hidden');
+    activeTurn.skeletonEl.classList.add('hidden');
+    activeTurn.footerEl.classList.remove('hidden');
+    for (const seg of activeTurn.activeSegments) {
+      if (seg.kind === 'text') {
+        seg.element.classList.remove('streaming-live');
+      }
+    }
+    activeTurn = null;
+  }
+  setLiveStatus(false, 'idle', label);
+  updateSendButton();
+  updateUndoRedoButtons();
+}
+
+async function requestStopGeneration(): Promise<void> {
+  if (!isStreaming) return;
+  if (isCancelling) {
+    forceResetStreamingState('Stopped');
+    return;
+  }
+  isCancelling = true;
+  updateSendButton();
+  setLiveStatus(true, 'warming', 'Stopping...');
+  if (cancelFailsafeTimer !== null) {
+    window.clearTimeout(cancelFailsafeTimer);
+  }
+  cancelFailsafeTimer = window.setTimeout(() => {
+    if (isStreaming) {
+      forceResetStreamingState('Stopped');
+      showNotice('Stopped response wait.');
+    }
+  }, 2600);
+  await window.agentOverlay.cancelTurn();
+}
+
 async function submitPrompt(overridePrompt?: QueuedPrompt): Promise<void> {
   clipboardActionsBar.classList.add('hidden');
   const raw = overridePrompt ? overridePrompt.text.trim() : composerInput.value.trim();
@@ -1481,7 +1556,7 @@ async function submitPrompt(overridePrompt?: QueuedPrompt): Promise<void> {
 
   if (isStreaming && !overridePrompt) {
     if (!hasDraft) {
-      await window.agentOverlay.cancelTurn();
+      await requestStopGeneration();
       return;
     }
     const text = composerInput.value.trim();
@@ -1495,7 +1570,7 @@ async function submitPrompt(overridePrompt?: QueuedPrompt): Promise<void> {
     if (settings.followUpBehavior === 'steer') {
       queuedFollowUp = { text: `[Steering]: ${text}`, attachments: atts, steer: true };
       renderQueuedBanner();
-      await window.agentOverlay.cancelTurn();
+      await requestStopGeneration();
     } else {
       queuedFollowUp = { text, attachments: atts, steer: false };
       renderQueuedBanner();
@@ -1526,6 +1601,7 @@ async function submitPrompt(overridePrompt?: QueuedPrompt): Promise<void> {
   }
 
   isStreaming = true;
+  isCancelling = false;
   followBottom = true;
   redoStack = [];
   btnScrollBottom.classList.add('hidden');
@@ -1548,10 +1624,8 @@ async function submitPrompt(overridePrompt?: QueuedPrompt): Promise<void> {
     }
 
     const atts = overridePrompt ? [...overridePrompt.attachments] : [...pendingAttachments];
-    if (!overridePrompt) {
-      pendingAttachments = [];
-      renderAttachments();
-    }
+    pendingAttachments = [];
+    renderAttachments();
 
     if (turns.length === 0 && expanded) {
       currentSessionTitle = expanded.length > 28 ? `${expanded.slice(0, 28)}…` : expanded;
@@ -1599,6 +1673,11 @@ async function submitPrompt(overridePrompt?: QueuedPrompt): Promise<void> {
     await window.agentOverlay.sendPrompt(promptForAgent, atts);
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
+    if (cancelFailsafeTimer !== null) {
+      window.clearTimeout(cancelFailsafeTimer);
+      cancelFailsafeTimer = null;
+    }
+    isCancelling = false;
     isStreaming = false;
     updateSendButton();
     updateUndoRedoButtons();
@@ -1759,6 +1838,7 @@ function handleStreamEvent(ev: StreamEvent): void {
       break;
     case 'thinking_delta': {
       if (!activeTurn) break;
+      activeTurn.skeletonEl.classList.add('hidden');
       if (activeTurn.thinkingStartedAt === 0) {
         activeTurn.thinkingStartedAt = Date.now();
       }
@@ -1840,7 +1920,7 @@ function handleStreamEvent(ev: StreamEvent): void {
 
       if (!activeTurn.currentTextSegment) {
         const mdEl = document.createElement('div');
-        mdEl.className = 'assistant-markdown';
+        mdEl.className = 'assistant-markdown streaming-live';
         activeTurn.flowContainer.appendChild(mdEl);
         const segDom: ActiveSegmentDom = {
           kind: 'text',
@@ -1880,6 +1960,9 @@ function handleStreamEvent(ev: StreamEvent): void {
           lastSeg.durationMs = dur;
         }
         activeTurn.currentThinkingSegment = null;
+      }
+      if (activeTurn.currentTextSegment) {
+        activeTurn.currentTextSegment.element.classList.remove('streaming-live');
       }
       activeTurn.currentTextSegment = null;
       activeTurn.skeletonEl.classList.add('hidden');
@@ -2204,6 +2287,11 @@ function handleStreamEvent(ev: StreamEvent): void {
       break;
     }
     case 'done': {
+      if (cancelFailsafeTimer !== null) {
+        window.clearTimeout(cancelFailsafeTimer);
+        cancelFailsafeTimer = null;
+      }
+      isCancelling = false;
       isStreaming = false;
       updateSendButton();
       updateUndoRedoButtons();
@@ -2235,6 +2323,7 @@ function handleStreamEvent(ev: StreamEvent): void {
         // Finalize all segments
         for (const seg of activeTurn.activeSegments) {
           if (seg.kind === 'text') {
+            seg.element.classList.remove('streaming-live');
             seg.element.innerHTML = renderMarkdownHtml(seg.markdownRaw || '');
             void hydrateRenderedMarkdown(seg.element, false);
           } else if (seg.kind === 'thought') {
@@ -2640,7 +2729,7 @@ async function renderHistoryList(container: HTMLElement): Promise<void> {
 
     const hMeta = document.createElement('div');
     hMeta.style.cssText = 'font-size:11px;color:var(--text-muted);';
-    const turnCount = s.turns?.length ?? 0;
+    const turnCount = s.turnCount ?? s.turns?.length ?? 0;
     const countLabel =
       turnCount > 0
         ? `${turnCount} turn${turnCount === 1 ? '' : 's'}`
@@ -2734,6 +2823,9 @@ async function renderHistoryList(container: HTMLElement): Promise<void> {
         }
         needsContextReplay = false;
       } else {
+        if (!s.turns || s.turns.length === 0) {
+          s.turns = await window.agentOverlay.loadSessionTurns(s.id);
+        }
         needsContextReplay = (s.turns?.length ?? 0) > 0;
       }
       currentSessionId = s.id;
@@ -2807,7 +2899,7 @@ btnRevertMode.addEventListener('click', async () => {
 btnQueuedSteer.addEventListener('click', async () => {
   if (!queuedFollowUp) return;
   queuedFollowUp = { ...queuedFollowUp, text: `[Steering]: ${queuedFollowUp.text}`, steer: true };
-  await window.agentOverlay.cancelTurn();
+  await requestStopGeneration();
 });
 btnQueuedEdit.addEventListener('click', () => {
   if (!queuedFollowUp) return;
@@ -2832,8 +2924,27 @@ document.getElementById('btn-history')?.addEventListener('click', () => {
   void openHistoryModal();
 });
 document.getElementById('btn-settings')?.addEventListener('click', openSettingsModal);
+function cycleVerboseOutputMode(): void {
+  const order: VerboseOutputMode[] = ['all', 'hide_thinking', 'answer_only'];
+  const labels: Record<VerboseOutputMode, string> = {
+    all: 'Output: Show All (Thinking + Tools)',
+    hide_thinking: 'Output: Hide Thinking',
+    answer_only: 'Output: Minimal (Answer Only)',
+  };
+  const nextIdx = (order.indexOf(settings?.verboseOutput || 'all') + 1) % order.length;
+  const nextMode = order[nextIdx];
+  void window.agentOverlay.updateSettings({ verboseOutput: nextMode }).then((updated) => {
+    settings = updated;
+    applyVerboseModeClass();
+    showNotice(labels[nextMode]);
+  });
+}
+
 document.getElementById('btn-app-menu')?.addEventListener('click', (e) => {
   const btn = e.currentTarget as HTMLElement;
+  const curVerbose = settings?.verboseOutput || 'all';
+  const verboseTag =
+    curVerbose === 'hide_thinking' ? 'Hide Thinking' : curVerbose === 'answer_only' ? 'Answer Only' : 'All';
   popovers.openList({
     anchor: btn,
     placement: 'below',
@@ -2847,6 +2958,15 @@ document.getElementById('btn-app-menu')?.addEventListener('click', (e) => {
         icon: 'codicon-add',
         onSelect: () => {
           void startNewConversation();
+        },
+      },
+      {
+        id: 'toggle_verbose',
+        title: `Verbose Output (${verboseTag})`,
+        detail: 'Cycle All / Hide Thinking / Answer Only · Ctrl+Shift+V',
+        icon: 'codicon-eye-closed',
+        onSelect: () => {
+          cycleVerboseOutputMode();
         },
       },
       {
@@ -3027,22 +3147,48 @@ gitBranchChip.addEventListener('click', () => {
   });
 });
 
+let workspaceResetSeq = 0;
+
+function resetWorkspaceSessionUi(dir: string): void {
+  const seq = ++workspaceResetSeq;
+  if (settings) settings.workspaceDir = dir;
+  currentSessionWorkspaceDir = dir;
+  currentSessionId = null;
+  currentSessionIsRemote = false;
+  currentSessionUpdatedAt = 0;
+  currentSessionTitle = 'New chat';
+  sessionTitleChip.textContent = 'New chat';
+  turns = [];
+  undoStack = [];
+  redoStack = [];
+  pendingAttachments = [];
+  renderAttachments();
+  rebuildMessagesList();
+  updateUndoRedoButtons();
+  renderHeaderAndPickers();
+  void refreshGitGlance();
+  void (async () => {
+    await refreshHistoryModalList();
+    try {
+      const list = await window.agentOverlay.listSessions();
+      if (seq === workspaceResetSeq) {
+        showNotice(`${basename(dir)} · ${list.length} session(s)`);
+      }
+    } catch {
+      // ignore session preload failure on workspace switch
+    }
+  })();
+}
+
 btnWorkspace.addEventListener('click', async () => {
   const chosen = await window.agentOverlay.pickWorkspaceFolder();
   if (chosen) {
-    if (settings) settings.workspaceDir = chosen;
-    currentSessionWorkspaceDir = chosen;
-    renderHeaderAndPickers();
-    void refreshGitGlance();
-    showNotice(`Workspace folder: ${basename(chosen)}`);
+    resetWorkspaceSessionUi(chosen);
   }
 });
 window.agentOverlay.onWorkspaceChanged?.((dir) => {
   if (dir) {
-    if (settings) settings.workspaceDir = dir;
-    currentSessionWorkspaceDir = dir;
-    renderHeaderAndPickers();
-    void refreshGitGlance();
+    resetWorkspaceSessionUi(dir);
   }
 });
 btnHarness.addEventListener('click', openHarnessMenu);
@@ -3180,6 +3326,64 @@ composerInput.addEventListener('keydown', (e) => {
   }
 });
 
+function handlePasteEvent(e: ClipboardEvent): void {
+  const dt = e.clipboardData;
+  if (dt?.items) {
+    const imgItems = Array.from(dt.items).filter((item) => item.type.startsWith('image/'));
+    if (imgItems.length > 0) {
+      e.preventDefault();
+      for (const item of imgItems) {
+        const file = item.getAsFile();
+        if (!file) continue;
+        const reader = new FileReader();
+        reader.onload = () => {
+          if (typeof reader.result === 'string') {
+            addAttachment({
+              id: `att_paste_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+              kind: 'image',
+              name: file.name || `pasted-${Date.now()}.png`,
+              mimeType: file.type || 'image/png',
+              dataUrl: reader.result,
+            });
+          }
+        };
+        reader.readAsDataURL(file);
+      }
+      return;
+    }
+  }
+  if (dt?.files && dt.files.length > 0) {
+    const imgFile = Array.from(dt.files).find((f) => f.type.startsWith('image/'));
+    if (imgFile) {
+      e.preventDefault();
+      const reader = new FileReader();
+      reader.onload = () => {
+        if (typeof reader.result === 'string') {
+          addAttachment({
+            id: `att_paste_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+            kind: 'image',
+            name: imgFile.name || `pasted-${Date.now()}.png`,
+            mimeType: imgFile.type,
+            dataUrl: reader.result,
+          });
+        }
+      };
+      reader.readAsDataURL(imgFile);
+      return;
+    }
+  }
+  // Synchronously probe native Electron clipboard image before the browser inserts any fallback text/URI
+  const nativeImg = window.agentOverlay.readClipboardImageSync?.();
+  if (nativeImg && nativeImg.kind === 'image') {
+    e.preventDefault();
+    addAttachment(nativeImg);
+  }
+}
+
+composerInput.addEventListener('paste', (e) => {
+  handlePasteEvent(e);
+});
+
 async function triggerClipboardCompanionFlow(preFetched?: ChatAttachment | null): Promise<void> {
   const att = preFetched !== undefined ? preFetched : await window.agentOverlay.readClipboardContext(true);
   if (!att) {
@@ -3205,7 +3409,7 @@ clipboardActionsBar.querySelectorAll<HTMLButtonElement>('[data-clip-action]').fo
     const promptMap: Record<string, string> = {
       Explain: 'Explain the attached clipboard/screen content clearly and break down key details.',
       Summarize: 'Summarize the key points from the attached clipboard content concisely.',
-      Translate: 'Translate the attached content cleanly into natural Vietnamese (or English if already Vietnamese).',
+      Translate: 'Translate the attached content clearly into English (or the target language specified).',
       Fix: 'Identify any errors, bugs, or issues in the attached content and provide a concrete fix.',
     };
     clipboardActionsBar.classList.add('hidden');
@@ -3285,40 +3489,78 @@ appShell.addEventListener('drop', (e) => {
   }
 });
 
-// Global overlay keyboard shortcuts
+// Overlay-only keyboard shortcuts (only active when overlay is visible & focused)
 window.addEventListener('keydown', (e) => {
-  if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'z') {
+  if (document.hidden || !overlayVisible) return;
+  const mod = e.ctrlKey || e.metaKey;
+
+  if (mod && e.shiftKey && e.key.toLowerCase() === 'z') {
     e.preventDefault();
     void undoChatRevert();
     return;
   }
-  if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'y') {
+  if (mod && e.shiftKey && e.key.toLowerCase() === 'y') {
     e.preventDefault();
     void redoChatRevert();
     return;
   }
-  if ((e.ctrlKey || e.metaKey) && e.key === '.') {
+  if (mod && e.key === '.') {
     e.preventDefault();
     openModelPicker();
     return;
   }
-  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'n') {
+  if (mod && e.key === ',') {
+    e.preventDefault();
+    const isSettingsOpen =
+      !modalBackdrop.classList.contains('hidden') && modalTitle.textContent === 'Settings';
+    if (isSettingsOpen) closeModal();
+    else openSettingsModal();
+    return;
+  }
+  if (mod && e.key.toLowerCase() === 'h') {
+    e.preventDefault();
+    const isHistoryOpen =
+      !modalBackdrop.classList.contains('hidden') &&
+      modalTitle.textContent?.includes('Conversation History');
+    if (isHistoryOpen) closeModal();
+    else void openHistoryModal();
+    return;
+  }
+  if (mod && e.key.toLowerCase() === 'n') {
     e.preventDefault();
     void startNewConversation();
     return;
   }
-  if ((e.ctrlKey || e.metaKey) && e.altKey && e.key.toLowerCase() === 'g') {
+  if (mod && e.key.toLowerCase() === 'l' && !e.altKey) {
+    e.preventDefault();
+    composerInput.focus();
+    return;
+  }
+  if (mod && e.shiftKey && e.key.toLowerCase() === 'v') {
+    e.preventDefault();
+    cycleVerboseOutputMode();
+    return;
+  }
+  if (
+    (e.altKey && !mod && e.key.toLowerCase() === 'm') ||
+    (mod && e.shiftKey && e.key.toLowerCase() === 'm')
+  ) {
+    e.preventDefault();
+    btnMic?.click();
+    return;
+  }
+  if (mod && e.altKey && e.key.toLowerCase() === 'g') {
     e.preventDefault();
     void window.agentOverlay.toggleGhostMode();
     return;
   }
-  if ((e.ctrlKey || e.metaKey) && e.altKey && e.key.toLowerCase() === 'q') {
+  if (mod && e.altKey && e.key.toLowerCase() === 'q') {
     e.preventDefault();
     void triggerClipboardCompanionFlow();
     return;
   }
   if (
-    ((e.ctrlKey || e.metaKey) && e.altKey && e.key.toLowerCase() === 'l') ||
+    (mod && e.altKey && e.key.toLowerCase() === 'l') ||
     (e.metaKey && e.shiftKey && e.key.toLowerCase() === 'l')
   ) {
     e.preventDefault();
@@ -3338,7 +3580,9 @@ window.addEventListener('keydown', (e) => {
       closeModal();
     } else if (popovers.isOpen()) {
       popovers.close();
-    } else if (!isStreaming) {
+    } else if (isStreaming) {
+      void requestStopGeneration();
+    } else {
       void window.agentOverlay.hideWindow();
     }
   }
@@ -3633,9 +3877,11 @@ function cancelSpeechRecording(): void {
   browserRecognizedTranscript = '';
   speechLiveCommitted = '';
   speechLiveInterim = '';
+  speechPrevInterimWords = [];
+  hideLiveVoicePreview();
   isRecordingSpeech = false;
   btnMic?.classList.remove('recording');
-  btnMic?.setAttribute('title', 'Voice Input (Speech-to-Text)');
+  btnMic?.setAttribute('title', 'Voice Input (Alt+M / Ctrl+Shift+M)');
   if (mediaRecorder && mediaRecorder.state !== 'inactive') {
     try {
       mediaRecorder.stop();
@@ -3650,8 +3896,9 @@ function cancelSpeechRecording(): void {
 
 function cancelSpeechTranscription(): void {
   isTranscribingSpeech = false;
+  hideLiveVoicePreview();
   btnMic?.classList.remove('transcribing');
-  btnMic?.setAttribute('title', 'Voice Input (Speech-to-Text)');
+  btnMic?.setAttribute('title', 'Voice Input (Alt+M / Ctrl+Shift+M)');
   showNotice('Voice transcription cancelled.');
 }
 
@@ -3659,14 +3906,51 @@ let speechBaseText = '';
 let speechCursorStart = 0;
 let speechLiveCommitted = '';
 let speechLiveInterim = '';
+let speechPrevInterimWords: string[] = [];
 
-function updateLiveSpeechDisplay(committed: string, interim: string): void {
+function hideLiveVoicePreview(): void {
+  liveVoicePreviewEl?.classList.add('hidden');
+  if (liveVoiceCommittedEl) liveVoiceCommittedEl.textContent = '';
+  if (liveVoiceInterimEl) liveVoiceInterimEl.textContent = '';
+}
+
+function splitStableSpeechText(rawText: string): { committed: string; interim: string } {
+  const words = rawText.trim().split(/\s+/).filter(Boolean);
+  if (words.length <= 1) {
+    speechPrevInterimWords = words;
+    return { committed: '', interim: rawText.trim() };
+  }
+  let common = 0;
+  const maxCommon = Math.min(speechPrevInterimWords.length, words.length - 1);
+  while (
+    common < maxCommon &&
+    speechPrevInterimWords[common].toLowerCase() === words[common].toLowerCase()
+  ) {
+    common++;
+  }
+  speechPrevInterimWords = words;
+  return {
+    committed: words.slice(0, common).join(' '),
+    interim: words.slice(common).join(' '),
+  };
+}
+
+function updateLiveSpeechDisplay(committed: string, interim: string, finalized = false): void {
   const before = speechBaseText.slice(0, speechCursorStart);
   const after = speechBaseText.slice(speechCursorStart);
   const needsLeadingSpace = before.length > 0 && !before.endsWith(' ') && !before.endsWith('\n');
   const leading = needsLeadingSpace ? ' ' : '';
   const spoken = (committed + (interim ? (committed ? ' ' : '') + interim : '')).trim();
   if (!spoken) return;
+
+  if (finalized) {
+    hideLiveVoicePreview();
+  } else if (liveVoicePreviewEl) {
+    liveVoicePreviewEl.classList.remove('hidden');
+    if (liveVoiceCommittedEl) liveVoiceCommittedEl.textContent = committed ? `${committed} ` : '';
+    if (liveVoiceInterimEl) liveVoiceInterimEl.textContent = interim;
+  }
+
   const fullInsertion = leading + spoken;
   composerInput.value = before + fullInsertion + after;
   const newCursor = before.length + fullInsertion.length;
@@ -3740,7 +4024,7 @@ function openVoiceMethodPickerModal(st: SpeechStatus, autoRecordAfterSetup = fal
   const providerSelect = document.createElement('select');
   providerSelect.className = 'field-select';
   providerSelect.innerHTML =
-    '<option value="gemini">Google Gemini API</option><option value="openai">OpenAI Whisper API</option>';
+    '<option value="gemini">Google Gemini API</option><option value="openai">OpenAI Whisper API</option><option value="groq">Groq Whisper Turbo API</option><option value="dashscope">Qwen / DashScope ASR</option>';
   const keyInput = document.createElement('input');
   keyInput.type = 'password';
   keyInput.className = 'field-input';
@@ -3774,7 +4058,7 @@ function openVoiceMethodPickerModal(st: SpeechStatus, autoRecordAfterSetup = fal
     clearCloudBtn.className = 'mini-action-btn danger';
     clearCloudBtn.textContent = 'Clear Key';
     clearCloudBtn.addEventListener('click', async () => {
-      await window.agentOverlay.clearCloudSpeechKey(providerSelect.value as 'gemini' | 'openai');
+      await window.agentOverlay.clearCloudSpeechKey(providerSelect.value as CloudSpeechProvider);
       const nextSt = await window.agentOverlay.getSpeechStatus();
       openVoiceMethodPickerModal(nextSt, autoRecordAfterSetup);
     });
@@ -3783,7 +4067,7 @@ function openVoiceMethodPickerModal(st: SpeechStatus, autoRecordAfterSetup = fal
 
   saveCloudBtn.addEventListener('click', async () => {
     const res = await window.agentOverlay.saveCloudSpeechKey(
-      providerSelect.value as 'gemini' | 'openai',
+      providerSelect.value as CloudSpeechProvider,
       keyInput.value,
     );
     if (!res.ok) {
@@ -3894,49 +4178,242 @@ function openVoiceMethodPickerModal(st: SpeechStatus, autoRecordAfterSetup = fal
   modalBackdrop.classList.remove('hidden');
 }
 
+function openVoiceQuickPopover(st: SpeechStatus): void {
+  if (!btnMic) {
+    openVoiceMethodPickerModal(st, true);
+    return;
+  }
+  popovers.openCustom({
+    anchor: btnMic,
+    placement: 'above',
+    minWidth: 300,
+    headerText: 'Quick Voice Setup',
+    render: (body, close) => {
+      body.style.display = 'flex';
+      body.style.flexDirection = 'column';
+      body.style.gap = '8px';
+
+      const cloudBox = document.createElement('div');
+      cloudBox.className = 'voice-method-card';
+      cloudBox.style.padding = '8px 10px';
+      cloudBox.innerHTML = `<div class="voice-method-header"><strong>Cloud API</strong><span class="voice-badge">Instant · 0 MB</span></div>`;
+      const provSel = document.createElement('select');
+      provSel.className = 'field-select';
+      provSel.innerHTML =
+        '<option value="gemini">Google Gemini</option><option value="openai">OpenAI Whisper</option><option value="groq">Groq Whisper Turbo</option><option value="dashscope">Qwen / DashScope ASR</option>';
+      const keyRow = document.createElement('div');
+      keyRow.style.cssText = 'display:flex;gap:5px;';
+      const keyInp = document.createElement('input');
+      keyInp.type = 'password';
+      keyInp.className = 'field-input';
+      keyInp.style.flex = '1';
+      keyInp.placeholder = 'Paste API key...';
+      const saveKeyBtn = document.createElement('button');
+      saveKeyBtn.type = 'button';
+      saveKeyBtn.className = 'mini-action-btn primary';
+      saveKeyBtn.textContent = 'Start';
+      const errLine = document.createElement('div');
+      errLine.style.cssText = 'font-size:11px;color:#f87171;';
+      saveKeyBtn.addEventListener('click', async () => {
+        const res = await window.agentOverlay.saveCloudSpeechKey(
+          provSel.value as CloudSpeechProvider,
+          keyInp.value,
+        );
+        if (!res.ok) {
+          errLine.textContent = res.error || 'Enter a valid API key.';
+          return;
+        }
+        settings = await window.agentOverlay.updateSettings({ speechMode: 'cloud', speechConfigured: true });
+        close();
+        await startSpeechRecording();
+      });
+      keyRow.append(keyInp, saveKeyBtn);
+      cloudBox.append(provSel, keyRow, errLine);
+
+      const localBox = document.createElement('div');
+      localBox.className = 'voice-method-card';
+      localBox.style.padding = '8px 10px';
+      localBox.innerHTML = `<div class="voice-method-header"><strong>Local Offline ASR</strong><span class="voice-badge">whisper.cpp &amp; sherpa-onnx</span></div>`;
+      const modelSel = document.createElement('select');
+      modelSel.className = 'field-select';
+      const quickIds = [
+        'large-v3-turbo-q5_0',
+        'small-q5_1',
+        'sherpa-qwen3-asr-0.6b-int8',
+        'sherpa-sense-voice-int8',
+        'sherpa-qwen3-asr-1.7b-int8',
+      ];
+      for (const qid of quickIds) {
+        const spec = st.models.find((m) => m.id === qid);
+        if (!spec) continue;
+        const opt = document.createElement('option');
+        opt.value = spec.id;
+        opt.textContent = spec.label;
+        modelSel.appendChild(opt);
+      }
+      const localRow = document.createElement('div');
+      localRow.style.cssText = 'display:flex;gap:6px;align-items:center;';
+      const dlBtn = document.createElement('button');
+      dlBtn.type = 'button';
+      dlBtn.className = 'mini-action-btn primary';
+      dlBtn.textContent = 'Download & Speak';
+      const allBtn = document.createElement('button');
+      allBtn.type = 'button';
+      allBtn.className = 'mini-action-btn';
+      allBtn.textContent = 'All Models...';
+      const progLine = document.createElement('div');
+      progLine.style.cssText = 'font-size:11px;color:var(--text-muted);';
+
+      dlBtn.addEventListener('click', async () => {
+        const chosenId = modelSel.value;
+        dlBtn.disabled = true;
+        dlBtn.textContent = 'Installing...';
+        const unsub = window.agentOverlay.onSpeechInstallProgress((p) => {
+          if (p.modelId === chosenId) progLine.textContent = p.detail;
+        });
+        try {
+          const res = await window.agentOverlay.installSpeechModel(chosenId);
+          unsub();
+          if (res.ok) {
+            settings = await window.agentOverlay.updateSettings({
+              speechMode: 'local',
+              speechModel: chosenId,
+              speechConfigured: true,
+            });
+            close();
+            await startSpeechRecording();
+          } else {
+            dlBtn.disabled = false;
+            dlBtn.textContent = 'Retry';
+            progLine.textContent = res.error || 'Download failed.';
+          }
+        } catch (err: any) {
+          unsub();
+          dlBtn.disabled = false;
+          dlBtn.textContent = 'Retry';
+          progLine.textContent = err?.message || 'Error';
+        }
+      });
+
+      allBtn.addEventListener('click', async () => {
+        close();
+        const latest = await window.agentOverlay.getSpeechStatus();
+        openOfflineModelManagerModal(latest, true);
+      });
+
+      localRow.append(dlBtn, allBtn);
+      localBox.append(modelSel, localRow, progLine);
+
+      const moreLink = document.createElement('button');
+      moreLink.type = 'button';
+      moreLink.className = 'mini-action-btn';
+      moreLink.style.width = '100%';
+      moreLink.textContent = 'More Voice & ASR Settings...';
+      moreLink.addEventListener('click', () => {
+        close();
+        modalTitle.textContent = 'Settings';
+        void renderTabbedSettingsDrawer({
+          container: modalBody,
+          settings,
+          initialTab: 'voice',
+          onUpdateSettings: async (patch) => {
+            settings = await window.agentOverlay.updateSettings(patch);
+            renderHeaderAndPickers();
+            void refreshGitGlance();
+            return settings;
+          },
+          onClose: closeModal,
+        });
+        modalBackdrop.classList.remove('hidden');
+      });
+
+      body.append(cloudBox, localBox, moreLink);
+    },
+  });
+}
+
 function openOfflineModelManagerModal(initialStatus: SpeechStatus, autoRecordAfterSetup = false): void {
-  modalTitle.textContent = 'Offline Speech Models & Runtime (Optional)';
+  modalTitle.textContent = 'Local ASR Engines & Models';
   modalBody.innerHTML = '';
 
   let st = initialStatus;
   let installingModelId: string | null = null;
   let editingModelId: string | null = null;
   let showAddForm = false;
+  let engineFilter: 'all' | SpeechEngineKind = 'all';
+  let searchQuery = '';
   let unsub: (() => void) | null = null;
 
   const renderManager = () => {
     modalBody.innerHTML = '';
 
-    // 1. Optional runtime bar
     const runtimeCard = document.createElement('div');
     runtimeCard.className = 'voice-method-card';
     const rtHead = document.createElement('div');
     rtHead.className = 'voice-method-header';
-    rtHead.innerHTML = '<strong>Optional Offline Runtime (whisper.cpp)</strong>';
+    rtHead.innerHTML = '<strong>Local Inference Engines (Optional)</strong>';
     const rtSub = document.createElement('div');
     rtSub.className = 'voice-method-sub';
-    rtSub.textContent = st.managedRuntimeInstalled
-      ? `Installed at ${st.managedRuntimePath}`
-      : 'Not installed yet — downloaded automatically on demand when you download a model.';
+    const wReady = st.runtimes?.whisperCpp?.installed;
+    const sReady = st.runtimes?.sherpaOnnx?.installed;
+    rtSub.textContent = `whisper.cpp: ${wReady ? 'Installed' : 'Downloaded on demand'} · sherpa-onnx: ${sReady ? 'Installed' : 'Downloaded on demand'}`;
     runtimeCard.append(rtHead, rtSub);
-    if (st.managedRuntimeInstalled) {
+    if (wReady || sReady) {
       const rtBtns = document.createElement('div');
       rtBtns.className = 'voice-crud-actions';
-      const rmRtBtn = document.createElement('button');
-      rmRtBtn.type = 'button';
-      rmRtBtn.className = 'mini-action-btn danger';
-      rmRtBtn.textContent = 'Remove Optional Runtime';
-      rmRtBtn.disabled = Boolean(installingModelId);
-      rmRtBtn.addEventListener('click', async () => {
-        await window.agentOverlay.uninstallSpeechRuntime();
-        st = await window.agentOverlay.getSpeechStatus();
-        renderManager();
-      });
-      rtBtns.appendChild(rmRtBtn);
+      if (wReady) {
+        const rmW = document.createElement('button');
+        rmW.type = 'button';
+        rmW.className = 'mini-action-btn danger';
+        rmW.textContent = 'Remove whisper.cpp';
+        rmW.disabled = Boolean(installingModelId);
+        rmW.addEventListener('click', async () => {
+          await window.agentOverlay.uninstallSpeechRuntime('whisper_cpp');
+          st = await window.agentOverlay.getSpeechStatus();
+          renderManager();
+        });
+        rtBtns.appendChild(rmW);
+      }
+      if (sReady) {
+        const rmS = document.createElement('button');
+        rmS.type = 'button';
+        rmS.className = 'mini-action-btn danger';
+        rmS.textContent = 'Remove sherpa-onnx';
+        rmS.disabled = Boolean(installingModelId);
+        rmS.addEventListener('click', async () => {
+          await window.agentOverlay.uninstallSpeechRuntime('sherpa_onnx');
+          st = await window.agentOverlay.getSpeechStatus();
+          renderManager();
+        });
+        rtBtns.appendChild(rmS);
+      }
       runtimeCard.appendChild(rtBtns);
     }
 
-    // 2. Progress bar (only active while downloading)
+    const filterBar = document.createElement('div');
+    filterBar.className = 'engine-filter-bar';
+    const filterDefs: Array<{ id: 'all' | SpeechEngineKind; label: string }> = [
+      { id: 'all', label: `All (${st.models.length})` },
+      { id: 'whisper_cpp', label: 'whisper.cpp (GGML)' },
+      { id: 'sherpa_onnx', label: 'sherpa-onnx (Qwen3 / SenseVoice / Whisper ONNX / Parakeet)' },
+    ];
+    for (const f of filterDefs) {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = `engine-pill-btn${engineFilter === f.id ? ' active' : ''}`;
+      b.textContent = f.label;
+      b.addEventListener('click', () => {
+        engineFilter = f.id;
+        renderManager();
+      });
+      filterBar.appendChild(b);
+    }
+    const searchInput = document.createElement('input');
+    searchInput.type = 'text';
+    searchInput.className = 'field-input';
+    searchInput.placeholder = 'Filter models (e.g. qwen, 1.7b, turbo, sensevoice, parakeet)...';
+    searchInput.value = searchQuery;
+
     const progWrap = document.createElement('div');
     progWrap.className = `voice-progress-wrap${installingModelId ? '' : ' hidden'}`;
     const progLabel = document.createElement('div');
@@ -3958,228 +4435,254 @@ function openOfflineModelManagerModal(initialStatus: SpeechStatus, autoRecordAft
     });
     progWrap.append(progLabel, progBar, cancelDlBtn);
 
-    // 3. Model CRUD List
     const list = document.createElement('div');
     list.className = 'voice-model-list';
-    for (const m of st.models) {
-      const card = document.createElement('div');
-      card.className = `voice-model-card${m.active ? ' selected' : ''}`;
-
-      const topRow = document.createElement('div');
-      topRow.className = 'voice-method-header';
-      const titleSpan = document.createElement('strong');
-      titleSpan.textContent = m.label;
-      topRow.appendChild(titleSpan);
-
-      const badges = document.createElement('div');
-      badges.style.cssText = 'display:inline-flex;gap:4px;flex-wrap:wrap;';
-      if (m.active) {
-        const b = document.createElement('span');
-        b.className = 'voice-badge active';
-        b.textContent = 'Active';
-        badges.appendChild(b);
-      }
-      if (m.installed) {
-        const b = document.createElement('span');
-        b.className = 'voice-badge installed';
-        b.textContent = 'Ready';
-        badges.appendChild(b);
-      }
-      const srcBadge = document.createElement('span');
-      srcBadge.className = 'voice-badge';
-      srcBadge.textContent =
-        m.source === 'builtin' ? 'Built-in' : m.source === 'custom_url' ? 'Custom URL' : 'Local File';
-      badges.appendChild(srcBadge);
-      topRow.appendChild(badges);
-
-      const sub = document.createElement('div');
-      sub.className = 'voice-method-sub';
-      const sizeStr = m.sizeBytes ? ` · ${(m.sizeBytes / (1024 * 1024)).toFixed(0)} MB` : '';
-      sub.textContent = `${m.description}${sizeStr}`;
-
-      card.append(topRow, sub);
-
-      if (editingModelId === m.id) {
-        const editForm = document.createElement('div');
-        editForm.className = 'voice-inline-form';
-        const eLabel = document.createElement('input');
-        eLabel.type = 'text';
-        eLabel.className = 'field-input';
-        eLabel.value = m.label;
-        const eDesc = document.createElement('input');
-        eDesc.type = 'text';
-        eDesc.className = 'field-input';
-        eDesc.value = m.description;
-        const eLoc = document.createElement('input');
-        eLoc.type = 'text';
-        eLoc.className = 'field-input';
-        eLoc.value = m.source === 'custom_url' ? m.url || '' : m.localPath || '';
-        const eErr = document.createElement('div');
-        eErr.className = 'field-hint';
-        eErr.style.cssText = 'font-size:11px;color:#f87171;';
-
-        const eBtns = document.createElement('div');
-        eBtns.className = 'voice-crud-actions';
-        if (m.source === 'custom_local') {
-          const brBtn = document.createElement('button');
-          brBtn.type = 'button';
-          brBtn.className = 'mini-action-btn';
-          brBtn.textContent = 'Browse...';
-          brBtn.addEventListener('click', async () => {
-            const p = await window.agentOverlay.pickSpeechModelFile();
-            if (p) eLoc.value = p;
-          });
-          eBtns.appendChild(brBtn);
+    const renderModelCards = () => {
+      list.innerHTML = '';
+      const q = searchQuery.trim().toLowerCase();
+      const filtered = st.models.filter((m) => {
+        if (engineFilter !== 'all' && m.engine !== engineFilter) return false;
+        if (q && !`${m.label} ${m.description} ${m.id} ${m.engine}`.toLowerCase().includes(q)) {
+          return false;
         }
-        const saveEditBtn = document.createElement('button');
-        saveEditBtn.type = 'button';
-        saveEditBtn.className = 'mini-action-btn primary';
-        saveEditBtn.textContent = 'Save';
-        saveEditBtn.addEventListener('click', async () => {
-          const res = await window.agentOverlay.updateSpeechModel(m.id, {
-            label: eLabel.value,
-            description: eDesc.value,
-            ...(m.source === 'custom_url' ? { url: eLoc.value } : { localPath: eLoc.value }),
-          });
-          if (!res.ok) {
-            eErr.textContent = res.error || 'Update failed.';
-            return;
-          }
-          editingModelId = null;
-          st = await window.agentOverlay.getSpeechStatus();
-          renderManager();
-        });
-        const cancelEditBtn = document.createElement('button');
-        cancelEditBtn.type = 'button';
-        cancelEditBtn.className = 'mini-action-btn';
-        cancelEditBtn.textContent = 'Cancel';
-        cancelEditBtn.addEventListener('click', () => {
-          editingModelId = null;
-          renderManager();
-        });
-        eBtns.append(saveEditBtn, cancelEditBtn);
-        editForm.append(eLabel, eDesc, eLoc, eBtns, eErr);
-        card.appendChild(editForm);
-      } else {
-        const actions = document.createElement('div');
-        actions.className = 'voice-crud-actions';
+        return true;
+      });
+      for (const m of filtered) {
+        const card = document.createElement('div');
+        card.className = `voice-model-card${m.active ? ' selected' : ''}`;
 
-        if (m.installed && !m.active) {
-          const useBtn = document.createElement('button');
-          useBtn.type = 'button';
-          useBtn.className = 'mini-action-btn primary';
-          useBtn.textContent = 'Use';
-          useBtn.disabled = Boolean(installingModelId);
-          useBtn.addEventListener('click', async () => {
-            st = await window.agentOverlay.selectSpeechModel(m.id);
-            settings = await window.agentOverlay.getSettings();
-            renderManager();
-          });
-          actions.appendChild(useBtn);
+        const topRow = document.createElement('div');
+        topRow.className = 'voice-method-header';
+        const titleSpan = document.createElement('strong');
+        titleSpan.textContent = m.label;
+        topRow.appendChild(titleSpan);
+
+        const badges = document.createElement('div');
+        badges.style.cssText = 'display:inline-flex;gap:4px;flex-wrap:wrap;';
+        const engBadge = document.createElement('span');
+        engBadge.className = 'voice-badge';
+        engBadge.textContent = m.engine === 'sherpa_onnx' ? 'sherpa-onnx' : 'whisper.cpp';
+        badges.appendChild(engBadge);
+        if (m.active) {
+          const b = document.createElement('span');
+          b.className = 'voice-badge active';
+          b.textContent = 'Active';
+          badges.appendChild(b);
         }
+        if (m.installed) {
+          const b = document.createElement('span');
+          b.className = 'voice-badge installed';
+          b.textContent = 'Ready';
+          badges.appendChild(b);
+        }
+        topRow.appendChild(badges);
 
-        if (!m.installed && m.url) {
-          const dlBtn = document.createElement('button');
-          dlBtn.type = 'button';
-          dlBtn.className = 'mini-action-btn primary';
-          dlBtn.textContent = 'Download';
-          dlBtn.disabled = Boolean(installingModelId);
-          dlBtn.addEventListener('click', async () => {
-            installingModelId = m.id;
-            renderManager();
-            progLabel.textContent = `Preparing ${m.label}...`;
-            progFill.style.width = '5%';
-            unsub = window.agentOverlay.onSpeechInstallProgress((p) => {
-              if (p.modelId !== m.id) return;
-              progLabel.textContent = p.detail;
-              progFill.style.width = `${Math.max(4, p.percent)}%`;
+        const sub = document.createElement('div');
+        sub.className = 'voice-method-sub';
+        const sizeStr = m.sizeBytes ? ` · ${(m.sizeBytes / (1024 * 1024)).toFixed(0)} MB` : '';
+        sub.textContent = `${m.description}${sizeStr}`;
+        card.append(topRow, sub);
+
+        if (editingModelId === m.id) {
+          const editForm = document.createElement('div');
+          editForm.className = 'voice-inline-form';
+          const eLabel = document.createElement('input');
+          eLabel.type = 'text';
+          eLabel.className = 'field-input';
+          eLabel.value = m.label;
+          const eDesc = document.createElement('input');
+          eDesc.type = 'text';
+          eDesc.className = 'field-input';
+          eDesc.value = m.description;
+          const eLoc = document.createElement('input');
+          eLoc.type = 'text';
+          eLoc.className = 'field-input';
+          eLoc.value = m.source === 'custom_url' ? m.url || '' : m.localPath || '';
+          const eErr = document.createElement('div');
+          eErr.className = 'field-hint';
+          eErr.style.cssText = 'font-size:11px;color:#f87171;';
+
+          const eBtns = document.createElement('div');
+          eBtns.className = 'voice-crud-actions';
+          if (m.source === 'custom_local') {
+            const brBtn = document.createElement('button');
+            brBtn.type = 'button';
+            brBtn.className = 'mini-action-btn';
+            brBtn.textContent = 'Browse...';
+            brBtn.addEventListener('click', async () => {
+              const p =
+                m.engine === 'sherpa_onnx'
+                  ? await window.agentOverlay.pickSpeechModelDirectory()
+                  : await window.agentOverlay.pickSpeechModelFile();
+              if (p) eLoc.value = p;
             });
-            try {
-              const res = await window.agentOverlay.installSpeechModel(m.id);
-              unsub?.();
-              unsub = null;
-              installingModelId = null;
-              if (res.ok) {
-                settings = await window.agentOverlay.updateSettings({
-                  speechMode: 'local',
-                  speechModel: m.id,
-                  speechConfigured: true,
-                });
-                st = await window.agentOverlay.getSpeechStatus();
-                showNotice(`Offline speech model ready (${m.label})`);
-                if (autoRecordAfterSetup) {
-                  closeModal();
-                  await startSpeechRecording();
-                  return;
-                }
-              } else {
-                showNotice(`Model download failed: ${res.error || 'Unknown error'}`, true);
-              }
-              renderManager();
-            } catch (err: any) {
-              unsub?.();
-              unsub = null;
-              installingModelId = null;
-              showNotice(`Model download failed: ${err?.message || 'Error'}`, true);
-              renderManager();
+            eBtns.appendChild(brBtn);
+          }
+          const saveEditBtn = document.createElement('button');
+          saveEditBtn.type = 'button';
+          saveEditBtn.className = 'mini-action-btn primary';
+          saveEditBtn.textContent = 'Save';
+          saveEditBtn.addEventListener('click', async () => {
+            const res = await window.agentOverlay.updateSpeechModel(m.id, {
+              label: eLabel.value,
+              description: eDesc.value,
+              ...(m.source === 'custom_url' ? { url: eLoc.value } : { localPath: eLoc.value }),
+            });
+            if (!res.ok) {
+              eErr.textContent = res.error || 'Update failed.';
+              return;
             }
-          });
-          actions.appendChild(dlBtn);
-        }
-
-        const isEditableCustom = m.source !== 'builtin' && !m.id.startsWith('local:');
-        if (isEditableCustom) {
-          const editBtn = document.createElement('button');
-          editBtn.type = 'button';
-          editBtn.className = 'mini-action-btn';
-          editBtn.textContent = 'Edit';
-          editBtn.disabled = Boolean(installingModelId);
-          editBtn.addEventListener('click', () => {
-            editingModelId = m.id;
-            renderManager();
-          });
-          actions.appendChild(editBtn);
-        }
-
-        if (m.installed || isEditableCustom) {
-          const delBtn = document.createElement('button');
-          delBtn.type = 'button';
-          delBtn.className = 'mini-action-btn danger';
-          delBtn.textContent = m.source === 'custom_local' && m.installed ? 'Remove' : 'Delete';
-          delBtn.disabled = Boolean(installingModelId);
-          delBtn.addEventListener('click', async () => {
-            await window.agentOverlay.deleteSpeechModel(m.id, m.source !== 'builtin');
-            settings = await window.agentOverlay.getSettings();
+            editingModelId = null;
             st = await window.agentOverlay.getSpeechStatus();
             renderManager();
           });
-          actions.appendChild(delBtn);
+          const cancelEditBtn = document.createElement('button');
+          cancelEditBtn.type = 'button';
+          cancelEditBtn.className = 'mini-action-btn';
+          cancelEditBtn.textContent = 'Cancel';
+          cancelEditBtn.addEventListener('click', () => {
+            editingModelId = null;
+            renderManager();
+          });
+          eBtns.append(saveEditBtn, cancelEditBtn);
+          editForm.append(eLabel, eDesc, eLoc, eBtns, eErr);
+          card.appendChild(editForm);
+        } else {
+          const actions = document.createElement('div');
+          actions.className = 'voice-crud-actions';
+
+          if (m.installed && !m.active) {
+            const useBtn = document.createElement('button');
+            useBtn.type = 'button';
+            useBtn.className = 'mini-action-btn primary';
+            useBtn.textContent = 'Use';
+            useBtn.disabled = Boolean(installingModelId);
+            useBtn.addEventListener('click', async () => {
+              st = await window.agentOverlay.selectSpeechModel(m.id);
+              settings = await window.agentOverlay.getSettings();
+              renderManager();
+            });
+            actions.appendChild(useBtn);
+          }
+
+          if (!m.installed && m.url) {
+            const dlBtn = document.createElement('button');
+            dlBtn.type = 'button';
+            dlBtn.className = 'mini-action-btn primary';
+            dlBtn.textContent = 'Download';
+            dlBtn.disabled = Boolean(installingModelId);
+            dlBtn.addEventListener('click', async () => {
+              installingModelId = m.id;
+              renderManager();
+              progLabel.textContent = `Preparing ${m.label}...`;
+              progFill.style.width = '5%';
+              unsub = window.agentOverlay.onSpeechInstallProgress((p) => {
+                if (p.modelId !== m.id) return;
+                progLabel.textContent = p.detail;
+                progFill.style.width = `${Math.max(4, p.percent)}%`;
+              });
+              try {
+                const res = await window.agentOverlay.installSpeechModel(m.id);
+                unsub?.();
+                unsub = null;
+                installingModelId = null;
+                if (res.ok) {
+                  settings = await window.agentOverlay.updateSettings({
+                    speechMode: 'local',
+                    speechModel: m.id,
+                    speechConfigured: true,
+                  });
+                  st = await window.agentOverlay.getSpeechStatus();
+                  showNotice(`Offline speech model ready (${m.label})`);
+                  if (autoRecordAfterSetup) {
+                    closeModal();
+                    await startSpeechRecording();
+                    return;
+                  }
+                } else {
+                  showNotice(`Model download failed: ${res.error || 'Unknown error'}`, true);
+                }
+                renderManager();
+              } catch (err: any) {
+                unsub?.();
+                unsub = null;
+                installingModelId = null;
+                showNotice(`Model download failed: ${err?.message || 'Error'}`, true);
+                renderManager();
+              }
+            });
+            actions.appendChild(dlBtn);
+          }
+
+          const isEditableCustom =
+            m.source !== 'builtin' && !m.id.startsWith('local:') && !m.id.startsWith('sherpa-local:');
+          if (isEditableCustom) {
+            const editBtn = document.createElement('button');
+            editBtn.type = 'button';
+            editBtn.className = 'mini-action-btn';
+            editBtn.textContent = 'Edit';
+            editBtn.disabled = Boolean(installingModelId);
+            editBtn.addEventListener('click', () => {
+              editingModelId = m.id;
+              renderManager();
+            });
+            actions.appendChild(editBtn);
+          }
+
+          if (m.installed || isEditableCustom) {
+            const delBtn = document.createElement('button');
+            delBtn.type = 'button';
+            delBtn.className = 'mini-action-btn danger';
+            delBtn.textContent = m.source === 'custom_local' && m.installed ? 'Remove' : 'Delete';
+            delBtn.disabled = Boolean(installingModelId);
+            delBtn.addEventListener('click', async () => {
+              await window.agentOverlay.deleteSpeechModel(m.id, m.source !== 'builtin');
+              settings = await window.agentOverlay.getSettings();
+              st = await window.agentOverlay.getSpeechStatus();
+              renderManager();
+            });
+            actions.appendChild(delBtn);
+          }
+
+          card.appendChild(actions);
         }
 
-        card.appendChild(actions);
+        list.appendChild(card);
       }
+    };
+    searchInput.addEventListener('input', () => {
+      searchQuery = searchInput.value;
+      renderModelCards();
+    });
+    renderModelCards();
 
-      list.appendChild(card);
-    }
-
-    // 4. "+ Add Custom Model" collapsible form
     const addSection = document.createElement('div');
     if (showAddForm) {
       const form = document.createElement('div');
       form.className = 'voice-method-card';
       const fTitle = document.createElement('div');
       fTitle.className = 'voice-method-header';
-      fTitle.innerHTML = '<strong>Add Custom Whisper Model</strong>';
+      fTitle.innerHTML = '<strong>Add Custom Local ASR Model</strong>';
+
+      const engSelect = document.createElement('select');
+      engSelect.className = 'field-select';
+      engSelect.innerHTML =
+        '<option value="whisper_cpp">whisper.cpp (GGML .bin)</option><option value="sherpa_onnx">sherpa-onnx (ONNX archive / HuggingFace repo / folder)</option>';
+
+      const kindSelect = document.createElement('select');
+      kindSelect.className = 'field-select hidden';
+      kindSelect.innerHTML =
+        '<option value="qwen3_asr">Qwen3-ASR</option><option value="whisper">Whisper ONNX</option><option value="sense_voice">SenseVoice</option><option value="nemo_transducer">NeMo Parakeet / Transducer</option><option value="funasr_nano">FunASR Nano</option><option value="cohere_transcribe">Cohere Transcribe</option>';
 
       const srcSelect = document.createElement('select');
       srcSelect.className = 'field-select';
       srcSelect.innerHTML =
-        '<option value="custom_url">Download from URL (.bin)</option><option value="custom_local">Existing Local File (.bin / .ggml)</option>';
+        '<option value="custom_url">Download from URL / HuggingFace Repo</option><option value="custom_local">Existing Local File / Directory</option>';
 
       const fLabel = document.createElement('input');
       fLabel.type = 'text';
       fLabel.className = 'field-input';
-      fLabel.placeholder = 'Model Name (e.g. Whisper Medium q5_0)';
+      fLabel.placeholder = 'Model Name';
 
       const fLocRow = document.createElement('div');
       fLocRow.style.cssText = 'display:flex;gap:6px;align-items:center;';
@@ -4193,24 +4696,35 @@ function openOfflineModelManagerModal(initialStatus: SpeechStatus, autoRecordAft
       fBrowse.className = 'mini-action-btn hidden';
       fBrowse.textContent = 'Browse...';
       fBrowse.addEventListener('click', async () => {
-        const picked = await window.agentOverlay.pickSpeechModelFile();
+        const picked =
+          engSelect.value === 'sherpa_onnx'
+            ? await window.agentOverlay.pickSpeechModelDirectory()
+            : await window.agentOverlay.pickSpeechModelFile();
         if (picked) {
           fLoc.value = picked;
           if (!fLabel.value.trim()) {
             const parts = picked.split(/[\\/]/);
-            fLabel.value = parts[parts.length - 1] || 'Custom Local Model';
+            fLabel.value = parts[parts.length - 1] || 'Custom Model';
           }
         }
       });
       fLocRow.append(fLoc, fBrowse);
 
-      srcSelect.addEventListener('change', () => {
+      const syncPlaceholders = () => {
+        const isSherpa = engSelect.value === 'sherpa_onnx';
         const isLocal = srcSelect.value === 'custom_local';
+        kindSelect.classList.toggle('hidden', !isSherpa);
         fBrowse.classList.toggle('hidden', !isLocal);
         fLoc.placeholder = isLocal
-          ? '/path/to/ggml-model.bin'
-          : 'https://huggingface.co/.../ggml-model.bin';
-      });
+          ? isSherpa
+            ? '/path/to/extracted-onnx-model-dir'
+            : '/path/to/ggml-model.bin'
+          : isSherpa
+            ? 'https://huggingface.co/owner/repo or .tar.bz2 URL'
+            : 'https://huggingface.co/.../ggml-model.bin';
+      };
+      engSelect.addEventListener('change', syncPlaceholders);
+      srcSelect.addEventListener('change', syncPlaceholders);
 
       const fDesc = document.createElement('input');
       fDesc.type = 'text';
@@ -4228,7 +4742,10 @@ function openOfflineModelManagerModal(initialStatus: SpeechStatus, autoRecordAft
       submitBtn.textContent = 'Add Model';
       submitBtn.addEventListener('click', async () => {
         const isLocal = srcSelect.value === 'custom_local';
+        const eng = engSelect.value as SpeechEngineKind;
         const res = await window.agentOverlay.addSpeechModel({
+          engine: eng,
+          sherpaKind: eng === 'sherpa_onnx' ? (kindSelect.value as any) : undefined,
           label: fLabel.value,
           description: fDesc.value,
           source: isLocal ? 'custom_local' : 'custom_url',
@@ -4254,14 +4771,14 @@ function openOfflineModelManagerModal(initialStatus: SpeechStatus, autoRecordAft
 
       const inner = document.createElement('div');
       inner.className = 'voice-inline-form';
-      inner.append(srcSelect, fLabel, fLocRow, fDesc, fBtns, fErr);
+      inner.append(engSelect, kindSelect, srcSelect, fLabel, fLocRow, fDesc, fBtns, fErr);
       form.append(fTitle, inner);
       addSection.appendChild(form);
     } else {
       const addToggleBtn = document.createElement('button');
       addToggleBtn.type = 'button';
       addToggleBtn.className = 'mini-action-btn';
-      addToggleBtn.textContent = '+ Add Custom Model (URL or Local File)';
+      addToggleBtn.textContent = '+ Add Custom Model (URL / HF Repo / Local)';
       addToggleBtn.disabled = Boolean(installingModelId);
       addToggleBtn.addEventListener('click', () => {
         showAddForm = true;
@@ -4270,13 +4787,12 @@ function openOfflineModelManagerModal(initialStatus: SpeechStatus, autoRecordAft
       addSection.appendChild(addToggleBtn);
     }
 
-    // 5. Footer navigation
     const footer = document.createElement('div');
     footer.style.cssText = 'display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:10px;flex-wrap:wrap;';
     const backBtn = document.createElement('button');
     backBtn.type = 'button';
     backBtn.className = 'mini-action-btn';
-    backBtn.textContent = '← Back to Voice Methods';
+    backBtn.textContent = '← Voice Methods';
     backBtn.disabled = Boolean(installingModelId);
     backBtn.addEventListener('click', async () => {
       const latest = await window.agentOverlay.getSpeechStatus();
@@ -4289,7 +4805,7 @@ function openOfflineModelManagerModal(initialStatus: SpeechStatus, autoRecordAft
       const recBtn = document.createElement('button');
       recBtn.type = 'button';
       recBtn.className = 'perm-btn primary';
-      recBtn.textContent = autoRecordAfterSetup ? 'Use Offline STT & Record' : 'Done';
+      recBtn.textContent = autoRecordAfterSetup ? 'Use Offline ASR & Record' : 'Done';
       recBtn.addEventListener('click', async () => {
         settings = await window.agentOverlay.updateSettings({
           speechMode: 'local',
@@ -4312,7 +4828,7 @@ function openOfflineModelManagerModal(initialStatus: SpeechStatus, autoRecordAft
     }
     footer.append(backBtn, rightBtns);
 
-    modalBody.append(runtimeCard, progWrap, list, addSection, footer);
+    modalBody.append(runtimeCard, filterBar, searchInput, progWrap, list, addSection, footer);
   };
 
   renderManager();
@@ -4346,7 +4862,7 @@ function setupSpeechToText(): void {
           (mode === 'auto' &&
             (st.hasCloudKey || st.hasCustomLocalBackend || (st.hasLocalEngine && st.hasLocalModel)));
         if (!isReady) {
-          openVoiceMethodPickerModal(st, true);
+          openVoiceQuickPopover(st);
           return;
         }
       } catch {
@@ -4461,11 +4977,12 @@ async function startSpeechRecording(): Promise<void> {
       browserSpeechRecognition = null;
     }
 
-    // 2. Progressive background transcription worker for local model or cloud AI ("nói đến đâu chữ nó hiện đến đấy")
+    // 2. Progressive background transcription worker for local model or cloud AI (700ms cadence)
     if (speechInterimInterval) clearInterval(speechInterimInterval);
+    speechPrevInterimWords = [];
     speechInterimInterval = setInterval(async () => {
       if (!isRecordingSpeech || isInterimTranscribing) return;
-      if (browserRecognizedTranscript?.trim()) return; // browser speech recognition is already providing real-time words
+      if (browserRecognizedTranscript?.trim()) return;
       let base64: string | null = null;
       if (pcmRecorder) {
         base64 = pcmRecorder.getSnapshotBase64();
@@ -4492,14 +5009,15 @@ async function startSpeechRecording(): Promise<void> {
           localCommand,
         });
         if (isRecordingSpeech && res.ok && res.text) {
-          updateLiveSpeechDisplay(res.text, '');
+          const split = splitStableSpeechText(res.text);
+          updateLiveSpeechDisplay(split.committed, split.interim, false);
         }
       } catch {
         // ignore background interim errors
       } finally {
         isInterimTranscribing = false;
       }
-    }, 1200);
+    }, 500);
 
     if (speechAutoStopTimer) clearTimeout(speechAutoStopTimer);
     speechAutoStopTimer = setTimeout(() => {
@@ -4624,7 +5142,7 @@ async function stopAndTranscribeSpeech(): Promise<void> {
 
     if (result.ok && result.text) {
       usedVoiceForDraft = true;
-      updateLiveSpeechDisplay(result.text, '');
+      updateLiveSpeechDisplay(result.text, '', true);
       composerInput.dispatchEvent(new Event('input', { bubbles: true }));
       composerInput.focus();
       const noticeLabel = lang === 'auto' ? '' : ` (${lang})`;
@@ -4634,11 +5152,12 @@ async function stopAndTranscribeSpeech(): Promise<void> {
       if (browserRecognizedTranscript?.trim()) {
         const cleaned = browserRecognizedTranscript.trim();
         usedVoiceForDraft = true;
-        updateLiveSpeechDisplay(cleaned, '');
+        updateLiveSpeechDisplay(cleaned, '', true);
         composerInput.dispatchEvent(new Event('input', { bubbles: true }));
         composerInput.focus();
         showNotice(`Transcribed (browser): "${cleaned.slice(0, 40)}${cleaned.length > 40 ? '...' : ''}"`);
       } else {
+        hideLiveVoicePreview();
         composerInput.value = speechBaseText;
         composerInput.setSelectionRange(speechCursorStart, speechCursorStart);
         autoResizeComposer();
@@ -4649,11 +5168,12 @@ async function stopAndTranscribeSpeech(): Promise<void> {
       if (browserRecognizedTranscript?.trim()) {
         const cleaned = browserRecognizedTranscript.trim();
         usedVoiceForDraft = true;
-        updateLiveSpeechDisplay(cleaned, '');
+        updateLiveSpeechDisplay(cleaned, '', true);
         composerInput.dispatchEvent(new Event('input', { bubbles: true }));
         composerInput.focus();
         showNotice(`Transcribed (browser): "${cleaned.slice(0, 40)}${cleaned.length > 40 ? '...' : ''}"`);
       } else {
+        hideLiveVoicePreview();
         composerInput.value = speechBaseText;
         composerInput.setSelectionRange(speechCursorStart, speechCursorStart);
         autoResizeComposer();
@@ -4661,7 +5181,7 @@ async function stopAndTranscribeSpeech(): Promise<void> {
         if (result.error?.includes('No local speech-to-text engine responded')) {
           void window.agentOverlay
             .getSpeechStatus()
-            .then((st) => openVoiceMethodPickerModal(st, true));
+            .then((st) => openVoiceQuickPopover(st));
         } else {
           showNotice(`Voice transcription failed: ${result.error || 'Unknown error'}`, true);
         }
@@ -4676,8 +5196,10 @@ async function stopAndTranscribeSpeech(): Promise<void> {
     isTranscribingSpeech = false;
     browserSpeechRecognition = null;
     browserRecognizedTranscript = '';
+    speechPrevInterimWords = [];
+    hideLiveVoicePreview();
     btnMic?.classList.remove('transcribing');
-    btnMic?.setAttribute('title', 'Voice Input (Speech-to-Text)');
+    btnMic?.setAttribute('title', 'Voice Input (Alt+M / Ctrl+Shift+M)');
   }
 }
 
@@ -4813,72 +5335,111 @@ async function bootstrap(): Promise<void> {
 let acpSyncTimer: ReturnType<typeof setInterval> | null = null;
 let isSyncingAcp = false;
 
-function startPeriodicAcpSync(): void {
-  if (acpSyncTimer) clearInterval(acpSyncTimer);
-  acpSyncTimer = setInterval(async () => {
-    if (isStreaming || isSyncingAcp || isRenamingHistorySession) return;
-    const isHistoryOpen =
-      !modalBackdrop.classList.contains('hidden') &&
-      modalTitle.textContent?.includes('Conversation History');
-
-    // Skip background polling when idle to save resources unless history is actively being viewed
-    if (!isHistoryOpen && (document.visibilityState === 'hidden' || !document.hasFocus())) {
-      return;
-    }
-
-    isSyncingAcp = true;
-    try {
-      if (isHistoryOpen) {
-        await refreshHistoryModalList();
-      } else if (currentSessionId && currentSessionIsRemote) {
-        // Lightweight session/list check first; only run heavy session/load replay when timestamp advances
-        const list = await window.agentOverlay.listSessions();
-        const remoteMeta = list.find((item) => item.id === currentSessionId);
-        if (remoteMeta && remoteMeta.updatedAt > currentSessionUpdatedAt) {
-          const res = await window.agentOverlay.loadRemoteSession(currentSessionId);
-          currentSessionUpdatedAt = remoteMeta.updatedAt;
-          if (res.ok && res.turns && res.turns.length >= turns.length) {
-            turns = structuredClone(res.turns);
-            if (remoteMeta.title && remoteMeta.title !== currentSessionTitle) {
-              currentSessionTitle = remoteMeta.title;
-              sessionTitleChip.textContent = remoteMeta.title;
-            }
-            rebuildMessagesList();
-            const serverName = getConnectedServerLabel();
-            showNotice(`Synced ${turns.length} turn(s) from ${serverName}`);
-          }
-        }
-      }
-    } catch {
-      // ignore periodic sync errors
-    } finally {
-      isSyncingAcp = false;
-    }
-  }, 7500); // Periodic sync interval between 5-10s (7.5s)
+function stopPeriodicAcpSync(): void {
+  if (acpSyncTimer) {
+    clearInterval(acpSyncTimer);
+    acpSyncTimer = null;
+  }
 }
 
-let lastFocusSync = 0;
-  window.addEventListener('focus', async () => {
-    if (isStreaming || !currentSessionId || !currentSessionIsRemote) return;
-    const now = Date.now();
-    if (now - lastFocusSync < 10_000) return;
-    lastFocusSync = now;
-    try {
+function turnListFingerprint(list: StoredTurn[]): string {
+  return JSON.stringify(
+    list.map((t) => [t.id, t.userText, t.assistantMarkdown, t.thinkingText, t.tools.length]),
+  );
+}
+
+async function syncActiveRemoteSessionNow(): Promise<void> {
+  if (isStreaming || isSyncingAcp || isRenamingHistorySession) return;
+  const isHistoryOpen =
+    !modalBackdrop.classList.contains('hidden') &&
+    modalTitle.textContent?.includes('Conversation History');
+
+  if (!isHistoryOpen && (!overlayVisible || document.visibilityState === 'hidden')) {
+    return;
+  }
+
+  isSyncingAcp = true;
+  try {
+    if (isHistoryOpen) {
+      await refreshHistoryModalList();
+    } else if (currentSessionId && currentSessionIsRemote) {
       const list = await window.agentOverlay.listSessions();
       const remoteMeta = list.find((item) => item.id === currentSessionId);
-      if (remoteMeta && remoteMeta.updatedAt > currentSessionUpdatedAt) {
+      if (!remoteMeta) {
+        currentSessionId = null;
+        currentSessionIsRemote = false;
+        currentSessionUpdatedAt = 0;
+        turns = [];
+        undoStack = [];
+        redoStack = [];
+        currentSessionTitle = 'New chat';
+        sessionTitleChip.textContent = 'New chat';
+        rebuildMessagesList();
+        updateUndoRedoButtons();
+        showNotice('Active session was removed on the ACP server.');
+        return;
+      }
+      if (remoteMeta.updatedAt > currentSessionUpdatedAt) {
         const res = await window.agentOverlay.loadRemoteSession(currentSessionId);
         currentSessionUpdatedAt = remoteMeta.updatedAt;
-        if (res.ok && res.turns && res.turns.length >= turns.length) {
+        let updatedUi = false;
+        if (remoteMeta.title && remoteMeta.title !== currentSessionTitle) {
+          currentSessionTitle = remoteMeta.title;
+          sessionTitleChip.textContent = remoteMeta.title;
+          updatedUi = true;
+        }
+        if (res.ok && Array.isArray(res.turns) && turnListFingerprint(res.turns) !== turnListFingerprint(turns)) {
           turns = structuredClone(res.turns);
           rebuildMessagesList();
+          updatedUi = true;
+        }
+        if (updatedUi) {
           const serverName = getConnectedServerLabel();
           showNotice(`Synced ${turns.length} turn(s) from ${serverName}`);
         }
       }
-    } catch {
-      // ignore
     }
+  } catch {
+    // ignore periodic sync errors
+  } finally {
+    isSyncingAcp = false;
+  }
+}
+
+function startPeriodicAcpSync(): void {
+  stopPeriodicAcpSync();
+  if (!overlayVisible || document.hidden) return;
+  acpSyncTimer = setInterval(() => {
+    void syncActiveRemoteSessionNow();
+  }, 8000);
+}
+
+window.agentOverlay.onVisibilityChanged?.((visible) => {
+  overlayVisible = visible;
+  document.body.classList.toggle('overlay-hidden', !visible);
+  if (!visible) {
+    stopPeriodicAcpSync();
+    if (statusTimerInterval !== null) {
+      window.clearInterval(statusTimerInterval);
+      statusTimerInterval = null;
+    }
+    if (isRecordingSpeech) {
+      cancelSpeechRecording();
+    }
+    stopSpeechPlayback();
+  } else {
+    startPeriodicAcpSync();
+    void syncActiveRemoteSessionNow();
+  }
+});
+
+let lastFocusSync = 0;
+  window.addEventListener('focus', async () => {
+    if (isStreaming || !overlayVisible) return;
+    const now = Date.now();
+    if (now - lastFocusSync < 6_000) return;
+    lastFocusSync = now;
+    void syncActiveRemoteSessionNow();
   });
 
   startPeriodicAcpSync();
